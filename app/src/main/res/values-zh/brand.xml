@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">岚文件</string>
+    <string name="brand_description">简洁高效的文件管理器，轻松管理本地与网络文件。</string>
+    <string name="brand_origin">本项目基于开源项目 Material Files 进行独立二次开发。</string>
+    <string name="brand_upstream_author">原项目作者</string>
+    <string name="brand_upstream_link">Material Files 原项目</string>
+    <string name="brand_upstream_privacy">原项目隐私政策</string>
+</resources>

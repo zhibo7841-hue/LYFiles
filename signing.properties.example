@@ -1,0 +1,4 @@
+# Optional absolute path to a dedicated keystore outside the checkout.
+# Supply passwords through the release process described in docs/RELEASE_PROCESS.md.
+storeFile=
+keyAlias=lyfiles

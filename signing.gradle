@@ -1,0 +1,63 @@
+import java.security.KeyStore
+import java.security.MessageDigest
+import javax.security.auth.x500.X500Principal
+
+// A local properties file may contain the path and alias. Passwords are supplied
+// only to the build process, never through Gradle project properties.
+def location = new Properties()
+def configFile = rootProject.file('signing.properties')
+if (configFile.isFile()) {
+    configFile.withInputStream { location.load(it) }
+}
+def keyPath = System.getenv('LYFILES_KEYSTORE') ?: location.getProperty('storeFile')
+def releaseAlias = System.getenv('LYFILES_KEY_ALIAS') ?: location.getProperty('keyAlias') ?: 'lyfiles'
+def password = System.getenv('LYFILES_STORE_PASSWORD')
+def entryPassword = System.getenv('LYFILES_KEY_PASSWORD') ?: password
+
+android.signingConfigs {
+    release {
+        if (keyPath) storeFile = rootProject.file(keyPath)
+        storePassword = password
+        keyAlias = releaseAlias
+        keyPassword = entryPassword
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = true
+    }
+}
+
+def verifyReleaseIdentity = tasks.register('verifyReleaseSigningIdentity') {
+    doLast {
+        if (location.containsKey('storePassword') || location.containsKey('keyPassword')) {
+            throw new GradleException('Remove plaintext passwords from signing.properties. See docs/RELEASE_PROCESS.md.')
+        }
+        if (!keyPath || !password || !entryPassword) {
+            throw new GradleException('LY Files release signing credentials are missing. See docs/RELEASE_PROCESS.md.')
+        }
+        def file = rootProject.file(keyPath).canonicalFile
+        if (!file.isFile() || file.toPath().startsWith(rootProject.projectDir.canonicalFile.toPath())) {
+            throw new GradleException('Use a dedicated release keystore outside the source tree.')
+        }
+        def store = KeyStore.getInstance(file, password.toCharArray())
+        if (!store.isKeyEntry(releaseAlias)) {
+            throw new GradleException('The selected release alias is not a private key entry.')
+        }
+        def cert = store.getCertificate(releaseAlias)
+        def fingerprint = MessageDigest.getInstance('SHA-256').digest(cert.encoded).encodeHex().toString()
+        // Android's standard development identity, including the earlier internal builds.
+        if (cert.subjectX500Principal.getName(X500Principal.RFC2253).split(',').any { it.equalsIgnoreCase('CN=Android Debug') }
+                || fingerprint == 'a64657acf5bd7a64c6d6901dfcaf593a0d249d8f7163672a294ee8d957b8785c') {
+            throw new GradleException('A dedicated LY Files release certificate is required.')
+        }
+        def expected = System.getenv('LYFILES_CERT_SHA256')
+        if (expected && !fingerprint.equalsIgnoreCase(expected.replace(':', ''))) {
+            throw new GradleException('Release certificate does not match the expected SHA-256 fingerprint.')
+        }
+        cert.checkValidity()
+    }
+}
+tasks.configureEach {
+    if (name in ['validateSigningRelease', 'packageRelease', 'signReleaseBundle']) {
+        dependsOn(verifyReleaseIdentity)
+    }
+}

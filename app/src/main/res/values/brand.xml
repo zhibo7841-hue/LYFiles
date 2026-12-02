@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="brand_names" translatable="false">岚文件 / LY Files</string>
+    <string name="brand_studio" translatable="false">by LanYun Studio</string>
+    <string name="brand_description">A simple, efficient file manager for local and network files.</string>
+    <string name="brand_origin">Independently developed from the open-source Material Files project.</string>
+    <string name="brand_upstream_author">Original project author</string>
+    <string name="brand_upstream_link">Material Files on GitHub</string>
+    <string name="brand_upstream_privacy">Original project privacy policy</string>
+</resources>

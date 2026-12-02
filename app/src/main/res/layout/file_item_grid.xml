@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!--
+  ~ Copyright (c) 2023 Hai Zhang <dreaming.in.code.zh@gmail.com>
+  ~ All Rights Reserved.
+  -->
+
+<me.zhanghai.android.files.ui.CheckableForegroundLinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/itemLayout"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:foreground="?selectableItemBackground"
+    android:minHeight="@dimen/touch_target_size"
+    android:paddingBottom="6dp"
+    android:orientation="vertical">
+
+    <FrameLayout
+        android:id="@+id/previewLayout"
+        android:layout_width="88dp"
+        android:layout_height="88dp"
+        android:layout_gravity="center_horizontal"
+        android:duplicateParentState="true">
+
+        <me.zhanghai.android.files.ui.DisabledAlphaImageView
+            android:id="@+id/directoryThumbnailImage"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:duplicateParentState="true"
+            android:scaleType="fitCenter"
+            android:src="@drawable/file_directory_thumbnail" />
+
+        <ImageView
+            android:id="@+id/directoryMark"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:padding="2dp"
+            android:background="@drawable/file_standard_mark_back"
+            android:layout_gravity="center"
+            android:translationY="2dp"
+            app:tint="@android:color/white" />
+
+        <me.zhanghai.android.files.ui.DisabledAlphaImageView
+            android:id="@+id/thumbnailIconImage"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center"
+            android:duplicateParentState="true"
+            android:scaleType="fitCenter" />
+
+        <me.zhanghai.android.files.ui.DisabledAlphaImageView
+            android:id="@+id/thumbnailImage"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:duplicateParentState="true"
+            android:scaleType="fitCenter"
+            app:shapeAppearance="?shapeAppearanceSmallComponent" />
+
+
+        <me.zhanghai.android.files.ui.DisabledAlphaImageView
+            android:id="@+id/appIconBadgeImage"
+            android:layout_width="@dimen/file_app_mark_size"
+            android:layout_height="@dimen/file_app_mark_size"
+            android:layout_gravity="center"
+            android:duplicateParentState="true"
+            android:scaleType="fitCenter"
+            android:background="@drawable/file_app_mark_back"
+            android:visibility="invisible" />
+
+        <me.zhanghai.android.files.ui.DisabledAlphaImageView
+            android:id="@+id/badgeImage"
+            android:layout_width="@dimen/badge_size"
+            android:layout_height="@dimen/badge_size"
+            android:layout_gravity="bottom|start"
+            android:background="@drawable/badge_background_18dp"
+            android:duplicateParentState="true" />
+
+        <ImageView
+            android:id="@+id/selectionBadge"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_gravity="bottom|end"
+            android:importantForAccessibility="no"
+            android:src="@drawable/file_grid_selection"
+            android:visibility="gone" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/nameText"
+        android:layout_marginTop="4dp"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:duplicateParentState="true"
+        android:ellipsize="end"
+        android:gravity="center"
+        android:lines="2"
+        android:textAppearance="?textAppearanceListItemSecondary" />
+</me.zhanghai.android.files.ui.CheckableForegroundLinearLayout>

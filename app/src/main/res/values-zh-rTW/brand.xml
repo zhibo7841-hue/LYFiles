@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="brand_description">簡潔高效的檔案管理器，輕鬆管理本機與網路檔案。</string>
+    <string name="brand_origin">本專案基於開放原始碼專案 Material Files 進行獨立二次開發。</string>
+    <string name="brand_upstream_author">原專案作者</string>
+    <string name="brand_upstream_link">Material Files 原專案</string>
+    <string name="brand_upstream_privacy">原專案隱私權政策</string>
+</resources>

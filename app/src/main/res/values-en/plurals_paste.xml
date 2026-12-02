@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="file_list_paste_move_status">
+        <item quantity="one">Cut %1$,d item</item>
+        <item quantity="other">Cut %1$,d items</item>
+    </plurals>
+    <plurals name="file_list_paste_copy_status">
+        <item quantity="one">Copied %1$,d item</item>
+        <item quantity="other">Copied %1$,d items</item>
+    </plurals>
+</resources>
