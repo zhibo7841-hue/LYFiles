@@ -814,10 +814,10 @@
     <string name="transfer_eta">Remaining %1$s</string>
     <string name="transfer_compact">Transferring · %1$s · %2$s</string>
     <string name="transfer_tasks">Active transfers (%1$d)</string>
-    <string name="file_list_grid_density">Display density</string>
-    <string name="file_list_density_comfortable">Comfortable</string>
-    <string name="file_list_density_standard">Standard</string>
-    <string name="file_list_density_compact">Compact</string>
+    <string name="file_list_grid_density">Icon size</string>
+    <string name="file_list_density_comfortable">Large</string>
+    <string name="file_list_density_standard">Medium</string>
+    <string name="file_list_density_compact">Small</string>
 
     <string name="transfer_rate_measure" translatable="false">888.88 MB/s</string>
     <plurals name="file_list_paste_move_status">

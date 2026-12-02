@@ -52,7 +52,7 @@ class FileListAdapter(
 ) : AnimatedListAdapter<FileItem, FileListAdapter.ViewHolder>(ITEM_CALLBACK), PopupTextProvider {
     private var isSearching = false
 
-    var gridDensity = GridDensity.COMFORTABLE
+    var gridDensity = GridDensity.STANDARD
         set(value) {
             if (field == value) return
             field = value
@@ -234,10 +234,18 @@ class FileListAdapter(
             width = root.context.dpToDimensionPixelSize(density.iconSizeDp)
             height = width
         }
-        if (density == GridDensity.COMPACT) {
-            appIconBadgeImage.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                marginEnd = root.context.dpToDimensionPixelSize(5)
-            }
+        appIconBadgeImage.updateLayoutParams {
+            width = root.context.dpToDimensionPixelSize(density.appMarkSizeDp)
+            height = width
+        }
+        directoryMark.updateLayoutParams {
+            width = root.context.dpToDimensionPixelSize(density.directoryMarkSizeDp)
+            height = width
+        }
+        selectionBadge.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+            width = root.context.dpToDimensionPixelSize(density.selectionBadgeSizeDp)
+            height = width
+            marginEnd = inset / 2
         }
         nameText.setPaddingRelative(inset, 0, inset, 0)
     }

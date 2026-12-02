@@ -31,4 +31,6 @@
     <color name="file_icon_yellow">#F8CF5C</color>
     <color name="file_audio_ink">#A4B4C6</color>
     <color name="file_folder_blue">#8BAED8</color>
+    <color name="file_grid_folder_tab">#6393CA</color>
+    <color name="file_grid_folder_front">#80AFE4</color>
 </resources>

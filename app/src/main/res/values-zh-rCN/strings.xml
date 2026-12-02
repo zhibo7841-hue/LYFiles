@@ -651,10 +651,10 @@
     <string name="transfer_eta">剩余 %1$s</string>
     <string name="transfer_compact">正在传输 · %1$s · %2$s</string>
     <string name="transfer_tasks">正在传输（%1$d 项）</string>
-    <string name="file_list_grid_density">显示密度</string>
-    <string name="file_list_density_comfortable">舒适</string>
-    <string name="file_list_density_standard">标准</string>
-    <string name="file_list_density_compact">紧凑</string>
+    <string name="file_list_grid_density">图标大小</string>
+    <string name="file_list_density_comfortable">大</string>
+    <string name="file_list_density_standard">中</string>
+    <string name="file_list_density_compact">小</string>
 
     <plurals name="file_list_paste_move_status">
         <item quantity="other">已剪切 %1$,d 项</item>

@@ -651,10 +651,10 @@
     <string name="transfer_eta">剩餘 %1$s</string>
     <string name="transfer_compact">正在傳輸 · %1$s · %2$s</string>
     <string name="transfer_tasks">正在傳輸（%1$d 項）</string>
-    <string name="file_list_grid_density">顯示密度</string>
-    <string name="file_list_density_comfortable">舒適</string>
-    <string name="file_list_density_standard">標準</string>
-    <string name="file_list_density_compact">緊湊</string>
+    <string name="file_list_grid_density">圖示大小</string>
+    <string name="file_list_density_comfortable">大</string>
+    <string name="file_list_density_standard">中</string>
+    <string name="file_list_density_compact">小</string>
 
     <plurals name="file_list_paste_move_status">
         <item quantity="other">已剪下 %1$,d 項</item>

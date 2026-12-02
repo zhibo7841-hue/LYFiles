@@ -1,10 +1,10 @@
 # 岚文件 / LY Files 隐私说明
 
-本说明适用于 LanYun Studio 基于 Material Files 独立开发的岚文件 1.0.0-preview.1。
+本说明适用于 LanYun Studio 基于 Material Files 开发的岚文件 1.0.0。
 
 ## 诊断与统计
 
-本预览版已移除 Firebase Analytics、Crashlytics 及原生崩溃处理组件。应用未接入替代的遥测或崩溃上报服务。文件操作失败时，应用仍可显示错误信息并向 Android 本地日志写入异常。日志可能包含相关路径或错误细节。
+岚文件已移除 Firebase Analytics、Crashlytics 及其原生崩溃处理组件。应用未接入替代的遥测或崩溃上报服务。文件操作失败时，应用仍可显示错误信息并向 Android 本地日志写入异常。日志可能包含相关路径或错误细节。
 
 ## 文件、连接与系统服务
 
@@ -19,7 +19,7 @@ Material Files 的原作者为 Hai Zhang。关于页保留原项目链接、上�
 
 ## English
 
-LY Files 1.0.0-preview.1 is an independent derivative of Material Files by LanYun Studio. This version removes Firebase Analytics, Java and native Crashlytics, and their reporting integrations. It has no replacement telemetry or crash-reporting service. File jobs still display errors and can write exception details, including paths, to Android's local logs.
+LY Files 1.0.0 is an independent derivative of Material Files by LanYun Studio. The app does not include Firebase Analytics, Java or native Crashlytics, or a replacement telemetry or crash-reporting service. File jobs can display errors and write exception details, including paths, to Android's local logs.
 
 LY Files uses device storage permissions and document grants to manage files. Remote file operations exchange credentials, directory information and file data with the selected server. Local name services and network discovery can also communicate over the network. Users start the phone's FTP server explicitly.
 
