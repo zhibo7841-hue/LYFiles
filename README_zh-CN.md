@@ -16,16 +16,17 @@
 
 ## 下载
 
-发布后可从发行页下载 `LYFiles-1.0.0.apk` 和 `SHA256SUMS.txt`。安装前可用校验文件核对 APK 的 SHA-256。[岚文件 1.0.0 发行页](../../releases/tag/v1.0.0)
+从发行页下载 `LYFiles-1.0.0.apk` 和 `SHA256SUMS.txt`。安装前可用校验文件核对 APK 的 SHA-256。[岚文件 1.0.0 发行页](https://github.com/zhibo7841-hue/LYFiles/releases/tag/v1.0.0)
 
 应用包名为 `com.lanyun.files`。已安装 LanYun Studio 同签名旧版岚文件的用户可以直接覆盖安装，保留原有设置。首次使用时，请授予存储访问权限，并按需添加网络位置。[构建与签名说明](docs/RELEASE_PROCESS.md)
 
 ## 已知限制
 
-- **SMB 的 P1 稳定性问题仍阻塞公开发布验收。** 网络长时间无响应时，服务端可能保留文件句柄直至会话关闭。底层套接字阻塞发送缺少应用层硬截止时间。失败或取消的复制可能留下仅写入一部分的目标文件，重试前请核对目标。
+- 网络长时间无响应时，共用该连接的传输可能一起失败。Android 解除阻塞写入和服务器释放文件句柄所需的时间尚未独立验证。
+- 复制或移动失败可能留下残件或名称以 .ly-move- 开头的临时目录。重试前请核对源和目标。从 SFTP 等位置移出文件时，如果另一位写入者同时用同名文件替换源，替换文件可能被误删。显式覆盖已有文件后，传输失败可能丢失原目标内容。
 - SFTP 当前接受服务器提供的主机密钥，缺少身份核验。已保存的连接凭据缺少额外的应用层加密，并可能进入系统备份。
 - 手机 FTP 服务默认允许匿名登录和写入。启动前请检查共享目录和访问设置。
 
 ## 项目来源与许可证
 
-岚文件基于 Hai Zhang 的 Material Files。原作者版权所有 © 2018 Hai Zhang。截至 2026-12-03，LanYun Studio 的修改包括独立应用身份与品牌图标、SMB 传输、网格与文件列表、传输信息显示，以及移除第三方统计和崩溃上报。项目按 GPL-3.0-or-later 授权。[上游 Material Files](https://github.com/zhanghai/MaterialFiles) · [许可证](LICENSE) · [第三方许可声明](app/src/main/res/raw/licenses.xml)
+岚文件基于 Hai Zhang 的 Material Files。原作者版权所有 © 2018 Hai Zhang。截至 2026-12-04，LanYun Studio 的修改包括独立应用身份与品牌图标、SMB 传输、网格与文件列表、传输信息显示，以及移除第三方统计和崩溃上报。项目按 GPL-3.0-or-later 授权。[上游 Material Files](https://github.com/zhanghai/MaterialFiles) · [许可证](LICENSE) · [第三方许可声明](app/src/main/res/raw/licenses.xml)

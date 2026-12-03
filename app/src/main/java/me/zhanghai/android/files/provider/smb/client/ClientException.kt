@@ -5,7 +5,9 @@
 
 package me.zhanghai.android.files.provider.smb.client
 
+import com.hierynomus.smbj.connection.ConnectionAccessor.CreditsNotAcquired
 import com.hierynomus.mserref.NtStatus
+import com.hierynomus.mssmb2.SMB2MessageCommandCode
 import com.hierynomus.mssmb2.SMBApiException
 import java8.nio.file.AccessDeniedException
 import java8.nio.file.AtomicMoveNotSupportedException
@@ -17,6 +19,14 @@ import java8.nio.file.NotDirectoryException
 import java8.nio.file.NotLinkException
 import me.zhanghai.android.files.provider.common.InvalidFileNameException
 import me.zhanghai.android.files.provider.common.IsDirectoryException
+import me.zhanghai.android.files.util.findCauseByClass
+import java.io.IOException
+import java.io.InterruptedIOException
+
+internal fun Throwable.localSmbInterrupt(): InterruptedException? =
+    findCauseByClass<InterruptedException>()?.takeIf {
+        it !is SmbPromiseWait.LocalInterruption || it.appliesHere()
+    }
 
 class ClientException : Exception {
     constructor() : super()
@@ -32,7 +42,7 @@ class ClientException : Exception {
 
     @Throws(AtomicMoveNotSupportedException::class)
     fun maybeThrowAtomicMoveNotSupportedException(file: String?, other: String?) {
-        if (status == NtStatus.STATUS_NOT_SAME_DEVICE) {
+        if (canFallbackFromRename()) {
             throw AtomicMoveNotSupportedException(file, other, message)
                 .apply { initCause(this@ClientException) }
         }
@@ -73,4 +83,30 @@ class ClientException : Exception {
                 else -> FileSystemException(file, other, message)
             }
         }.apply { initCause(this@ClientException) }
+
+    fun isCreateAccessDenied(): Boolean =
+        (cause as? SMBApiException)?.failedCommand == SMB2MessageCommandCode.SMB2_CREATE &&
+            status == NtStatus.STATUS_ACCESS_DENIED
+
+    fun isRenameCollision(): Boolean =
+        (cause as? SMBApiException)?.failedCommand == SMB2MessageCommandCode.SMB2_SET_INFO &&
+            status == NtStatus.STATUS_OBJECT_NAME_COLLISION
+
+    fun canFallbackFromRename(): Boolean {
+        val response = cause as? SMBApiException ?: return false
+        return response.failedCommand == SMB2MessageCommandCode.SMB2_SET_INFO &&
+            (status == NtStatus.STATUS_NOT_SAME_DEVICE || status == NtStatus.STATUS_NOT_SUPPORTED ||
+                status == NtStatus.STATUS_NOT_IMPLEMENTED)
+    }
+
+    fun localCancellation(): InterruptedIOException? =
+        if ((cause as? CreditsNotAcquired)?.interruptedHere() == true ||
+            (Thread.currentThread().isInterrupted && localSmbInterrupt() != null)) {
+            InterruptedIOException(message).apply { initCause(this@ClientException) }
+        } else {
+            null
+        }
+
+    fun toIOException(file: String?, other: String? = null): IOException =
+        localCancellation() ?: toFileSystemException(file, other)
 }

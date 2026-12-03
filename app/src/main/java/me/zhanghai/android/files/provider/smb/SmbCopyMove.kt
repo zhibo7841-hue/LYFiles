@@ -31,14 +31,14 @@ internal object SmbCopyMove {
         val sourceInformation = try {
             Client.getPathInformation(source, copyOptions.noFollowLinks)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(source.toString())
+            throw e.toIOException(source.toString())
         }
         sourceInformation as? FileInformation
             ?: throw FileSystemException(source.toString(), null, "Cannot copy shares")
         val targetInformation = try {
             Client.getPathInformation(target, true)
         } catch (e: ClientException) {
-            val exception = e.toFileSystemException(target.toString())
+            val exception = e.toIOException(target.toString())
             if (exception !is NoSuchFileException) {
                 throw exception
             }
@@ -75,7 +75,7 @@ internal object SmbCopyMove {
                 try {
                     Client.delete(target)
                 } catch (e: ClientException) {
-                    val exception = e.toFileSystemException(target.toString())
+                    val exception = e.toIOException(target.toString())
                     if (exception !is NoSuchFileException) {
                         throw exception
                     }
@@ -89,14 +89,14 @@ internal object SmbCopyMove {
             } catch (e: ClientException) {
                 (e.cause as? InterruptedIOException)?.let { throw it }
                 e.maybeThrowInvalidFileNameException(target.toString())
-                throw e.toFileSystemException(target.toString())
+                throw e.toIOException(target.toString())
             }
         } else if (sourceIsDirectory) {
             if (targetInformation != null) {
                 try {
                     Client.delete(target)
                 } catch (e: ClientException) {
-                    val exception = e.toFileSystemException(target.toString())
+                    val exception = e.toIOException(target.toString())
                     if (exception !is NoSuchFileException) {
                         throw exception
                     }
@@ -106,37 +106,37 @@ internal object SmbCopyMove {
                 Client.createDirectory(target, attributesToCopy)
             } catch (e: ClientException) {
                 e.maybeThrowInvalidFileNameException(target.toString())
-                throw e.toFileSystemException(target.toString())
+                throw e.toIOException(target.toString())
             }
             copyOptions.progressListener?.invoke(sourceInformation.endOfFile)
         } else if (sourceIsReparsePoint) {
             val sourceReparseData = try {
                 Client.readSymbolicLink(source)
             } catch (e: ClientException) {
-                throw e.toFileSystemException(source.toString())
+                throw e.toIOException(source.toString())
             }
             try {
                 Client.createSymbolicLink(target, sourceReparseData, attributesToCopy)
             } catch (e: ClientException) {
-                val exception = e.toFileSystemException(target.toString())
+                val exception = e.toIOException(target.toString())
                 if (exception is FileAlreadyExistsException && copyOptions.replaceExisting) {
                     try {
                         Client.delete(target)
                     } catch (e2: ClientException) {
-                        if (e2.toFileSystemException(target.toString()) !is NoSuchFileException) {
+                        if (e2.toIOException(target.toString()) !is NoSuchFileException) {
                             e2.addSuppressed(exception)
-                            throw e2.toFileSystemException(target.toString())
+                            throw e2.toIOException(target.toString())
                         }
                     }
                     try {
                         Client.createSymbolicLink(target, sourceReparseData, attributesToCopy)
                     } catch (e2: ClientException) {
                         e2.addSuppressed(exception)
-                        throw e2.toFileSystemException(target.toString())
+                        throw e2.toIOException(target.toString())
                     }
                 }
                 e.maybeThrowInvalidFileNameException(target.toString())
-                throw e.toFileSystemException(target.toString())
+                throw e.toIOException(target.toString())
             }
             copyOptions.progressListener?.invoke(sourceInformation.endOfFile)
         } else {
@@ -155,6 +155,7 @@ internal object SmbCopyMove {
             )
             Client.setFileInformation(target, true, fileInformation)
         } catch (e: ClientException) {
+            e.localCancellation()?.let { throw it }
             e.printStackTrace()
         }
         // TODO: Copy FileFullEaInformation.
@@ -165,14 +166,14 @@ internal object SmbCopyMove {
         val sourceInformation = try {
             Client.getPathInformation(source, true)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(source.toString())
+            throw e.toIOException(source.toString())
         }
         sourceInformation as? FileInformation
             ?: throw FileSystemException(source.toString(), null, "Cannot move shares")
         val targetInformation = try {
             Client.getPathInformation(target, true)
         } catch (e: ClientException) {
-            val exception = e.toFileSystemException(target.toString())
+            val exception = e.toIOException(target.toString())
             if (exception !is NoSuchFileException) {
                 throw exception
             }
@@ -190,30 +191,23 @@ internal object SmbCopyMove {
             if (!copyOptions.replaceExisting) {
                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
             }
-            try {
-                Client.delete(target)
-            } catch (e: ClientException) {
-                throw e.toFileSystemException(target.toString())
-            }
         }
-        var renameSuccessful = false
-        try {
-            Client.rename(source, target)
-            renameSuccessful = true
+        val renamed = try {
+            Client.rename(source, target, copyOptions.replaceExisting)
+            true
         } catch (e: ClientException) {
+            e.localCancellation()?.let { throw it }
             if (copyOptions.atomicMove) {
                 e.maybeThrowAtomicMoveNotSupportedException(source.toString(), target.toString())
                 e.maybeThrowInvalidFileNameException(target.toString())
-                throw e.toFileSystemException(source.toString(), target.toString())
+                throw e.toIOException(source.toString(), target.toString())
             }
-            // Ignored.
+            if (!e.canFallbackFromRename()) throw e.toIOException(source.toString(), target.toString())
+            false
         }
-        if (renameSuccessful) {
+        if (renamed) {
             copyOptions.progressListener?.invoke(sourceInformation.endOfFile)
             return
-        }
-        if (copyOptions.atomicMove) {
-            throw AssertionError()
         }
         var copyOptions = copyOptions
         if (!copyOptions.copyAttributes || !copyOptions.noFollowLinks) {
@@ -222,18 +216,6 @@ internal object SmbCopyMove {
                 copyOptions.progressListener
             )
         }
-        copy(source, target, copyOptions)
-        try {
-            Client.delete(source)
-        } catch (e: ClientException) {
-            if (e.toFileSystemException(source.toString()) !is NoSuchFileException) {
-                try {
-                    Client.delete(target)
-                } catch (e2: ClientException) {
-                    e.addSuppressed(e2.toFileSystemException(target.toString()))
-                }
-            }
-            throw e.toFileSystemException(source.toString())
-        }
+        Client.copyThenDeleteSource(source) { copy(source, target, copyOptions) }
     }
 }

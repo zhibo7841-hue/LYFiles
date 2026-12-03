@@ -8,6 +8,11 @@ package me.zhanghai.android.files.provider.smb
 import me.zhanghai.android.files.provider.common.AbstractWatchKey
 
 internal class SmbWatchKey(
-    watchService: SmbWatchService,
+    private val service: SmbWatchService,
     path: SmbPath
-) : AbstractWatchKey<SmbWatchKey, SmbPath>(watchService, path)
+) : AbstractWatchKey<SmbWatchKey, SmbPath>(service, path) {
+    override fun cancel() {
+        // The service joins the notifier, which must acquire the key lock before closing its directory.
+        service.cancel(this)
+    }
+}

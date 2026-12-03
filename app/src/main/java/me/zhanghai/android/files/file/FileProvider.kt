@@ -203,9 +203,11 @@ class FileProvider : ContentProvider() {
             throw e.toFileNotFoundException()
         }
         return try {
-            storageManager.openProxyFileDescriptorCompat(
-                modeBits, ChannelCallback(channel), callbackHandler
-            )
+            channel.openProxy {
+                storageManager.openProxyFileDescriptorCompat(
+                    modeBits, ChannelCallback(channel), callbackHandler
+                )
+            }
         } catch (e: IOException) {
             throw e.toFileNotFoundException()
         }
@@ -379,6 +381,14 @@ class FileProvider : ContentProvider() {
         )
     }
 }
+
+// A failed Android descriptor allocation has no callback owner to release the channel.
+internal inline fun <T> SeekableByteChannel.openProxy(open: () -> T): T =
+    try {
+        open()
+    } catch (failure: Throwable) {
+        use { throw failure }
+    }
 
 val Path.fileProviderUri: Uri
     get() {

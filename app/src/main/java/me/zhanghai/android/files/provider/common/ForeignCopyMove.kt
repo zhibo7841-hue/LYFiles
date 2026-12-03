@@ -6,10 +6,11 @@
 package me.zhanghai.android.files.provider.common
 
 import java8.nio.file.AtomicMoveNotSupportedException
+import java8.nio.file.DirectoryNotEmptyException
 import java8.nio.file.CopyOption
 import java8.nio.file.FileAlreadyExistsException
+import java8.nio.file.Files
 import java8.nio.file.LinkOption
-import java8.nio.file.NoSuchFileException
 import java8.nio.file.Path
 import java8.nio.file.StandardCopyOption
 import java8.nio.file.StandardOpenOption
@@ -18,10 +19,15 @@ import java8.nio.file.attribute.BasicFileAttributes
 import java8.nio.file.attribute.FileTime
 import me.zhanghai.android.files.provider.smb.SmbFileAttributes
 import me.zhanghai.android.files.provider.smb.SmbPath
+import me.zhanghai.android.files.provider.linux.LinuxPath
+import me.zhanghai.android.files.provider.smb.SmbFileSystemProvider
+import me.zhanghai.android.files.provider.smb.client.Client
+import me.zhanghai.android.files.provider.smb.client.ClientException
 import me.zhanghai.android.files.provider.smb.client.FileByteChannel
 import me.zhanghai.android.files.provider.smb.client.SmbDownload
 import java.io.Closeable
 import java.io.IOException
+import java.util.UUID
 
 internal object ForeignCopyMove {
     @Throws(IOException::class)
@@ -53,9 +59,6 @@ internal object ForeignCopyMove {
                 copySmbDownload(source, target, sourceAttributes.size(), linkOptions, copyOptions,
                     smbDownloadBlock, smbDownloadDepth)
             sourceAttributes.isRegularFile -> {
-                if (copyOptions.replaceExisting) {
-                    target.deleteIfExists()
-                }
                 val openOptions = if (copyOptions.noFollowLinks) {
                     arrayOf(LinkOption.NOFOLLOW_LINKS)
                 } else {
@@ -70,29 +73,32 @@ internal object ForeignCopyMove {
                     throw e
                 }
                 input.use { inputStream ->
-                    if (smbUploadDepth > 0 && sourceAttributes.size() > bufferSize) {
-                        val channel = target.newByteChannel(
-                            StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE
-                        )
-                        target.copyIntoNewTarget(channel) {
-                            (channel as FileByteChannel).uploadFrom(inputStream, bufferSize,
-                                smbUploadDepth, copyOptions.progressIntervalMillis, copyOptions.progressListener)
-                        }
-                    } else {
-                        val output = try {
-                            target.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-                        } catch (e: java8.nio.file.FileSystemException) {
-                            // Some servers report access denied for an existing directory.
-                            if (smallUpload && !copyOptions.replaceExisting &&
-                                (e is FileAlreadyExistsException || target.exists(LinkOption.NOFOLLOW_LINKS))) {
+                    if (copyOptions.replaceExisting) target.deleteIfExists()
+                    val bytes = if (smallUpload) sourceAttributes.size().toInt().coerceAtLeast(DEFAULT_BUFFER_SIZE)
+                        else bufferSize
+                    if (target is SmbPath) {
+                        val channel = try {
+                            Client.openCopyTarget(target)
+                        } catch (e: ClientException) {
+                            if (smallUpload && !copyOptions.replaceExisting && e.isCreateAccessDenied() &&
+                                target.exists(LinkOption.NOFOLLOW_LINKS)) {
                                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
                             }
-                            throw e
+                            throw e.toIOException(target.toString())
                         }
-                        target.copyIntoNewTarget(output) {
-                            val bytes = if (smallUpload) sourceAttributes.size().toInt().coerceAtLeast(DEFAULT_BUFFER_SIZE) else bufferSize
-                            inputStream.copyTo(output, bytes, copyOptions.progressIntervalMillis,
-                                copyOptions.progressListener)
+                        channel.writeNewCopy {
+                            if (smbUploadDepth > 0 && sourceAttributes.size() > bufferSize) {
+                                channel.uploadFrom(inputStream, bufferSize, smbUploadDepth,
+                                    copyOptions.progressIntervalMillis, copyOptions.progressListener)
+                            } else {
+                                inputStream.copyTo(channel.newOutputStream(), bytes,
+                                    copyOptions.progressIntervalMillis, copyOptions.progressListener)
+                            }
+                        }
+                    } else {
+                        val output = target.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+                        target.copyIntoNewTarget(output, source is SmbPath) {
+                            inputStream.copyTo(output, bytes, copyOptions.progressIntervalMillis, copyOptions.progressListener)
                         }
                     }
                 }
@@ -135,7 +141,7 @@ internal object ForeignCopyMove {
             val attrs = SmbFileAttributes.from(it.readFileInformation(), source)
             if (!attrs.isRegularFile || attrs.size() !in 0..limit.toLong()) return false
             val output = target.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-            target.copyIntoNewTarget(output) {
+            target.copyIntoNewTarget(output, fromSmb = true) {
                 it.newInputStream().copyTo(output, DEFAULT_BUFFER_SIZE, options.progressIntervalMillis, options.progressListener)
             }
             attrs
@@ -173,36 +179,24 @@ internal object ForeignCopyMove {
         source: Path, target: Path, size: Long, linkOptions: Array<LinkOption>, options: CopyOptions,
         blockSize: Int, depth: Int
     ) = SmbDownload.withWindow(depth) { window ->
-        if (options.replaceExisting) target.deleteIfExists()
         source.newByteChannel(StandardOpenOption.READ, *linkOptions).use { channel ->
+            if (options.replaceExisting) target.deleteIfExists()
             val output = target.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-            fun targetKey() = target.readAttributes(BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                .takeIf { it.isRegularFile }?.fileKey()
-            var createdKey: Any? = null
-            try {
-                output.use {
-                    // Without a known identity the copy can proceed, but cleanup cannot safely unlink it.
-                    createdKey = try { targetKey() } catch (_: IOException) { null }
-                    (channel as FileByteChannel).downloadTo(window, output, size, blockSize,
-                        options.progressIntervalMillis, options.progressListener)
-                }
-            } catch (failure: Throwable) {
-                try {
-                    if (createdKey != null && createdKey == targetKey()) {
-                        target.deleteIfExists()
-                    }
-                } catch (_: NoSuchFileException) {
-                    // The partial target has already been removed.
-                } catch (cleanup: Exception) {
-                    if (cleanup !== failure) failure.addSuppressed(cleanup)
-                }
-                throw failure
+            // A pathname cannot conditionally unlink this output's inode. Preserve any partial
+            // file and the original failure, even if a different file now occupies that name.
+            output.use {
+                (channel as FileByteChannel).downloadTo(window, output, size, blockSize,
+                    options.progressIntervalMillis, options.progressListener)
             }
             // Local output is complete and closed. A subsequent source close error still propagates.
         }
     }
 
-    private inline fun Path.copyIntoNewTarget(resource: Closeable, copy: () -> Unit) {
+    private inline fun Path.copyIntoNewTarget(resource: Closeable, fromSmb: Boolean, copy: () -> Unit) {
+        if (fromSmb) {
+            resource.use { copy() }
+            return
+        }
         var copied = false
         try {
             resource.use {
@@ -239,29 +233,54 @@ internal object ForeignCopyMove {
                 copyOptions.progressListener
             ).toArray()
         }
-        copy(source, target, *optionsForCopy)
-        try {
-            source.delete()
-        } catch (e: IOException) {
-            if (e !is NoSuchFileException) {
-                try {
-                    target.delete()
-                } catch (e2: IOException) {
-                    e.addSuppressed(e2)
-                } catch (e2: UnsupportedOperationException) {
-                    e.addSuppressed(e2)
-                }
+        if (source is SmbPath && source.provider === SmbFileSystemProvider) {
+            Client.copyThenDeleteSource(source) { copy(source, target, *optionsForCopy) }
+        } else {
+            val before = if (target is SmbPath && source is LinuxPath) {
+                source.readAttributes(BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } else null
+            copy(source, target, *optionsForCopy)
+            if (before != null) {
+                finishLocalFileMove(source, before)
+            } else {
+                source.delete()
             }
-            throw e
-        } catch (e: UnsupportedOperationException) {
-            try {
-                target.delete()
-            } catch (e2: IOException) {
-                e.addSuppressed(e2)
-            } catch (e2: UnsupportedOperationException) {
-                e.addSuppressed(e2)
-            }
-            throw e
         }
+    }
+
+    // POSIX unlink does not take an expected inode. Claim the source name into an exclusive
+    // sibling directory after copy, then verify the claimed object before deleting only there.
+    @JvmName("finishLocalFileMove")
+    internal fun finishLocalFileMove(source: Path, before: BasicFileAttributes) {
+        fun matches(path: Path): Boolean {
+            val current = path.readAttributes(BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            return before.fileKey() != null && before.fileKey() == current.fileKey() &&
+                before.isDirectory == current.isDirectory &&
+                (before.isDirectory || (before.size() == current.size() &&
+                    before.lastModifiedTime() == current.lastModifiedTime()))
+        }
+        if (!matches(source)) throw IOException("Move source changed or cannot be identified: $source")
+        if (before.isDirectory && source.newDirectoryStream().use { it.iterator().hasNext() }) {
+            throw DirectoryNotEmptyException(source.toString())
+        }
+        val holding = source.resolveSibling(".ly-move-" + UUID.randomUUID())
+        holding.createDirectory(setOf(PosixFileModeBit.OWNER_READ, PosixFileModeBit.OWNER_WRITE,
+            PosixFileModeBit.OWNER_EXECUTE).toAttribute())
+        val claimed = holding.resolve(source.fileName)
+        try {
+            Files.move(source, claimed, StandardCopyOption.ATOMIC_MOVE)
+            if (!matches(claimed)) throw IOException("Move source changed")
+            claimed.delete()
+        } catch (failure: IOException) {
+            // Never restore over a newly arrived name. rmdir succeeds only when the holding
+            // directory is empty. Report the recovery path for any retained object.
+            try {
+                holding.delete()
+            } catch (cleanup: IOException) {
+                failure.addSuppressed(cleanup)
+            }
+            throw IOException("Unable to finish moving $source. Check $claimed", failure)
+        }
+        holding.delete()
     }
 }

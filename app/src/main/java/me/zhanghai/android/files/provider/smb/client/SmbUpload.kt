@@ -1,5 +1,6 @@
 package me.zhanghai.android.files.provider.smb.client
 
+import com.hierynomus.smbj.connection.AuthenticatedTransportFactory
 import com.hierynomus.smbj.connection.ConnectionAccessor
 import com.hierynomus.smbj.io.ArrayByteChunkProvider
 import com.hierynomus.smbj.share.File
@@ -12,7 +13,10 @@ import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 /** Sequential upload to a newly created SMB file. Each pending slot owns one wire request. */
-internal class SmbUpload(private val file: File, private val blockSize: Int, private val depth: Int) {
+internal class SmbUpload @JvmOverloads constructor(
+    private val file: File, private val blockSize: Int, private val depth: Int,
+    private val clock: () -> Long = System::nanoTime
+) {
     private val tree = file.diskShare.treeConnect
     private val connection = tree.session.connection
     private val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(tree.config.writeTimeout)
@@ -28,7 +32,7 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
         var nextOffset = 0L
         var eof = false
         var progress = 0L
-        var lastProgress = System.nanoTime()
+        var lastProgress = clock()
         try {
             while (true) {
                 checkInterrupted()
@@ -60,7 +64,7 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
                     block.consumed += acknowledged
                     if (block.consumed < block.length) remainder.addLast(block) else free.addLast(block)
                     progress += acknowledged
-                    val now = System.nanoTime()
+                    val now = clock()
                     if (listener != null && now - lastProgress >= TimeUnit.MILLISECONDS.toNanos(intervalMillis)) {
                         listener(progress)
                         progress = 0
@@ -79,7 +83,7 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
             for (block in pending) drain(block, failure)
             when {
                 failure is InterruptedIOException || failure is Error -> throw failure
-                interrupted || failure.findCauseByClass<InterruptedException>() != null ->
+                interrupted || failure.localSmbInterrupt() != null ->
                     throw InterruptedIOException().apply { initCause(failure) }
                 failure is IOException -> throw failure
                 else -> throw IOException("SMB upload failed", failure)
@@ -93,7 +97,7 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
         val creditBytes = (credits.toLong() - 1).coerceAtLeast(1) * 65536
         val length = minOf((block.length - block.consumed).toLong(), creditBytes).toInt()
         val provider = SingleRequest(block.bytes, block.consumed, length, block.offset + block.consumed)
-        block.started = System.nanoTime()
+        block.started = clock()
         block.response = file.writeAsync(provider)
         pending.addLast(block)
         block.sent = provider.lastWriteSize
@@ -101,7 +105,7 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
     }
 
     private fun await(block: Block): Int {
-        val remaining = timeoutNanos - (System.nanoTime() - block.started)
+        val remaining = timeoutNanos - (clock() - block.started)
         // A zero configured timeout means unlimited in SMBJ.
         return if (timeoutNanos == 0L) block.response.get()
             else block.response.get(remaining.coerceAtLeast(1), TimeUnit.NANOSECONDS)
@@ -112,7 +116,7 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
         val limit = if (timeoutNanos > 0) timeoutNanos else TimeUnit.SECONDS.toNanos(60)
         var previousInterrupt: InterruptedException? = null
         while (true) {
-            val remaining = limit - (System.nanoTime() - block.started)
+            val remaining = limit - (clock() - block.started)
             try {
                 block.response.get(remaining.coerceAtLeast(1), TimeUnit.NANOSECONDS)
                 return
@@ -123,6 +127,11 @@ internal class SmbUpload(private val file: File, private val blockSize: Int, pri
                     previousInterrupt = interrupt
                     Thread.interrupted()
                     continue
+                }
+                // A timed-out wait does not remove SMBJ's registered WRITE. No caller remains
+                // to collect it after this drain. Fail the old connection without resending data.
+                if (clock() - block.started >= limit && !block.response.isDone) {
+                    AuthenticatedTransportFactory.retire(connection, failure)
                 }
                 if (e !== failure) failure.addSuppressed(e)
                 return

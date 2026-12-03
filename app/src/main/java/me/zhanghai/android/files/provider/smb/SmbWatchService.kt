@@ -11,6 +11,7 @@ import com.hierynomus.mssmb2.SMB2CompletionFilter
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.mssmb2.messages.SMB2ChangeNotifyResponse
 import com.hierynomus.smbj.share.Directory
+import java8.nio.file.ClosedWatchServiceException
 import java8.nio.file.Path
 import java8.nio.file.StandardWatchEventKinds
 import java8.nio.file.WatchEvent
@@ -18,6 +19,7 @@ import me.zhanghai.android.files.provider.FileSystemProviders
 import me.zhanghai.android.files.provider.common.AbstractWatchService
 import me.zhanghai.android.files.provider.smb.client.Client
 import me.zhanghai.android.files.provider.smb.client.ClientException
+import me.zhanghai.android.files.provider.smb.client.transferTo
 import me.zhanghai.android.files.util.closeSafe
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -25,7 +27,10 @@ import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
 
 // @see https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/05869c32-39f0-4726-afc9-671b76ae5ca7
-internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
+internal class SmbWatchService(
+    private val openDirectory: (SmbPath) -> Directory = { Client.openDirectoryForChangeNotification(it) }
+) : AbstractWatchService<SmbWatchKey>() {
+    private var acceptingRegistrations = true
     private val notifiers = mutableMapOf<SmbPath, Notifier>()
 
     @Throws(IOException::class)
@@ -48,8 +53,9 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
             throw UnsupportedOperationException(modifier.name())
         }
         synchronized(notifiers) {
+            if (!acceptingRegistrations) throw ClosedWatchServiceException()
             var notifier = notifiers[path]
-            if (notifier != null) {
+            if (notifier != null && notifier.isWatching) {
                 notifier.kinds = kindSet
             } else {
                 notifier = Notifier(this, path, kindSet)
@@ -61,16 +67,24 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
     }
 
     private fun removeNotifier(notifier: Notifier) {
-        synchronized(notifiers) { notifiers -= notifier.key.watchable() }
+        synchronized(notifiers) {
+            val path = notifier.key.watchable()
+            if (notifiers[path] === notifier) notifiers -= path
+        }
     }
 
     override fun cancel(key: SmbWatchKey) {
-        val notifier = synchronized(notifiers) { notifiers.remove(key.watchable())!! }
-        notifier.interrupt()
+        val notifier = synchronized(notifiers) {
+            val path = key.watchable()
+            notifiers[path]?.takeIf { it.key === key }?.also { notifiers -= path }
+        } ?: return
+        key.setInvalid()
+        notifier.stopWatching()
         try {
             notifier.join()
-        } catch (e: InterruptedException) {
-            e.printStackTrace()
+        } catch (_: InterruptedException) {
+            // The notifier already owns its CLOSE and still finishes after this caller leaves.
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -78,11 +92,12 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
     override fun onClose() {
         // Don't keep synchronized on notifiers, or we may get a deadlock when joining.
         val notifiers = synchronized(notifiers) {
+            acceptingRegistrations = false
             notifiers.values.toList().also { notifiers.clear() }
         }
         var exception: IOException? = null
+        notifiers.forEach { it.stopWatching() }
         for (notifier in notifiers) {
-            notifier.interrupt()
             try {
                 notifier.join()
             } catch (e: InterruptedException) {
@@ -94,7 +109,10 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
                 }
             }
         }
-        exception?.let { throw it }
+        exception?.let {
+            Thread.currentThread().interrupt()
+            throw it
+        }
     }
 
     private class Notifier @Throws(IOException::class) constructor(
@@ -105,6 +123,11 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
     ) : Thread("SmbWatchService.Notifier-${id.getAndIncrement()}") {
         val key = SmbWatchKey(watchService, path)
 
+        private enum class Phase { WATCHING, STOP_REQUESTED, CLOSING }
+        private val phaseLock = Any()
+        @Volatile private var phase = Phase.WATCHING
+        val isWatching: Boolean get() = phase == Phase.WATCHING
+
         private val directory: Directory
 
         @Volatile
@@ -113,17 +136,29 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
         init {
             isDaemon = true
             try {
-                directory = Client.openDirectoryForChangeNotification(path)
-                future = Client.requestDirectoryChangeNotification(directory, COMPLETION_FILTER)
+                directory = watchService.openDirectory(path)
+                future = directory.transferTo {
+                    Client.requestDirectoryChangeNotification(it, COMPLETION_FILTER)
+                }
             } catch (e: ClientException) {
-                throw e.toFileSystemException(path.toString())
+                throw e.toIOException(path.toString())
+            }
+        }
+
+        fun stopWatching() {
+            synchronized(phaseLock) {
+                if (!isWatching) return
+                phase = Phase.STOP_REQUESTED
+                interrupt()
             }
         }
 
         override fun run() {
+            var failure: Exception? = null
             try {
-                loop@ while (true) {
+                while (isWatching) {
                     val response = future.get()
+                    if (!isWatching) break
                     when (response.header.statusCode) {
                         NtStatus.STATUS_NOTIFY_ENUM_DIR.value ->
                             key.addEvent(StandardWatchEventKinds.OVERFLOW, null)
@@ -147,22 +182,37 @@ internal class SmbWatchService : AbstractWatchService<SmbWatchKey>() {
                                 response.header, "Change notify failed for ${key.watchable()}"
                             )
                     }
-                    future = Client.requestDirectoryChangeNotification(directory, COMPLETION_FILTER)
+                    if (isWatching) {
+                        future = Client.requestDirectoryChangeNotification(directory, COMPLETION_FILTER)
+                    }
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
-                key.setInvalid()
-                if (!(e is InterruptedException || e is InterruptedIOException)) {
-                    key.signal()
-                }
-                watchService.removeNotifier(this)
+                failure = e
             } finally {
-                // FIXME: We should cancel the CHANGE_NOTIFY request, but it currently crashes SMBJ.
-                // https://github.com/hierynomus/smbj/issues/572
-                // com.hierynomus.smbj.common.SMBRuntimeException:
-                // Unknown SMB2 Message Command type: SMB2_CANCEL
-                //future.cancel(true)
-                directory.closeSafe()
+                val requested = synchronized(phaseLock) {
+                    val stopping = phase == Phase.STOP_REQUESTED
+                    phase = Phase.CLOSING
+                    stopping
+                }
+                // The notifier's own wake-up must not interrupt its handle CLOSE. stopWatching()
+                // cannot interrupt again after the phase transition. Preserve the flag on exit.
+                val restoreInterrupt = requested && Thread.interrupted()
+                try {
+                    try {
+                        key.setInvalid()
+                        if (!requested && failure != null
+                            && failure !is InterruptedException && failure !is InterruptedIOException) {
+                            failure.printStackTrace()
+                            key.signal()
+                        }
+                    } finally {
+                        // A local cancellation cannot confirm the remote watch ended. Close its directory once.
+                        directory.closeSafe()
+                    }
+                } finally {
+                    if (restoreInterrupt) Thread.currentThread().interrupt()
+                    watchService.removeNotifier(this)
+                }
             }
         }
 

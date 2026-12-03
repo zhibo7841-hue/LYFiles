@@ -12,7 +12,7 @@ import me.zhanghai.android.files.util.hash
 @Parcelize
 internal class SmbFileKey(
     private val path: SmbPath,
-    private val fileId: Long
+    internal val fileId: Long
 ) : Parcelable {
     override fun equals(other: Any?): Boolean {
         if (this === other) {

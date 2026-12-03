@@ -43,8 +43,185 @@ abstract class SmbNonceVisitor implements com.android.build.api.instrumentation.
     }
 }
 
+// Only wrap the send-and-wait instruction in the two synchronous ownership operations.
+// Keep SMBJ's request construction, status policy, exception and successful hot path.
+abstract class SmbOwnershipVisitor implements com.android.build.api.instrumentation.AsmClassVisitorFactory<com.android.build.api.instrumentation.InstrumentationParameters.None> {
+    boolean isInstrumentable(com.android.build.api.instrumentation.ClassData data) {
+        data.className == 'com.hierynomus.smbj.share.Share'
+    }
+
+    org.objectweb.asm.ClassVisitor createClassVisitor(com.android.build.api.instrumentation.ClassContext context,
+                                                       org.objectweb.asm.ClassVisitor downstream) {
+        return new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, downstream) {
+            Set<String> guarded = new HashSet<>()
+
+            @Override
+            org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                def method = super.visitMethod(access, name, desc, signature, exceptions)
+                if (!(name in ['createFile', 'closeFileId'])) return method
+                def handler = new org.objectweb.asm.Label()
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, method) {
+                    @Override
+                    void visitMethodInsn(int opcode, String owner, String called, String descriptor, boolean itf) {
+                        if (opcode != org.objectweb.asm.Opcodes.INVOKESPECIAL || owner != 'com/hierynomus/smbj/share/Share' ||
+                                called != 'sendReceive' || descriptor != '(Lcom/hierynomus/mssmb2/SMB2Packet;Ljava/lang/String;Ljava/lang/Object;Lcom/hierynomus/smbj/share/StatusHandler;J)Lcom/hierynomus/mssmb2/SMB2Packet;') {
+                            super.visitMethodInsn(opcode, owner, called, descriptor, itf)
+                            return
+                        }
+                        if (!guarded.add(name)) throw new GradleException('Reaudit the SMBJ ownership boundary')
+                        def start = new org.objectweb.asm.Label()
+                        def end = new org.objectweb.asm.Label()
+                        super.visitTryCatchBlock(start, end, handler, 'java/lang/RuntimeException')
+                        super.visitLabel(start)
+                        super.visitMethodInsn(opcode, owner, called, descriptor, itf)
+                        super.visitLabel(end)
+                    }
+
+                    @Override
+                    void visitMaxs(int maxStack, int maxLocals) {
+                        if (!guarded.contains(name)) throw new GradleException('Missing SMBJ ownership exchange')
+                        super.visitLabel(handler)
+                        super.visitFrame(org.objectweb.asm.Opcodes.F_SAME1, 0, null, 1, ['java/lang/RuntimeException'] as Object[])
+                        super.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0)
+                        super.visitInsn(name == 'createFile' ? org.objectweb.asm.Opcodes.ICONST_1 : org.objectweb.asm.Opcodes.ICONST_0)
+                        super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC, 'com/hierynomus/smbj/share/ShareOwnership',
+                                'onFailure', '(Ljava/lang/RuntimeException;Lcom/hierynomus/smbj/share/Share;Z)Ljava/lang/RuntimeException;', false)
+                        super.visitInsn(org.objectweb.asm.Opcodes.ATHROW)
+                        super.visitMaxs(Math.max(maxStack, 3), maxLocals)
+                    }
+                }
+            }
+
+            @Override
+            void visitEnd() {
+                if (guarded.size() != 2) throw new GradleException('Reaudit the pinned SMBJ ownership methods')
+                super.visitEnd()
+            }
+        }
+    }
+}
+
+// A queued sender can acquire the Connection lock after the retiring writer. Check
+// inside its try/finally, before it can consume credits or publish an orphan request.
+abstract class SmbSendVisitor implements com.android.build.api.instrumentation.AsmClassVisitorFactory<com.android.build.api.instrumentation.InstrumentationParameters.None> {
+    boolean isInstrumentable(com.android.build.api.instrumentation.ClassData data) {
+        data.className == 'com.hierynomus.smbj.connection.Connection'
+    }
+
+    org.objectweb.asm.ClassVisitor createClassVisitor(com.android.build.api.instrumentation.ClassContext context,
+                                                       org.objectweb.asm.ClassVisitor downstream) {
+        return new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, downstream) {
+            int packetReads = 0
+            int creditAcquisitions = 0
+
+            @Override
+            org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                def method = super.visitMethod(access, name, desc, signature, exceptions)
+                if (name != 'send' || desc != '(Lcom/hierynomus/mssmb2/SMB2Packet;)Ljava/util/concurrent/Future;') return method
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, method) {
+                    @Override
+                    void visitMethodInsn(int opcode, String owner, String called, String descriptor, boolean itf) {
+                        if (opcode == org.objectweb.asm.Opcodes.INVOKEVIRTUAL && owner == 'com/hierynomus/smbj/connection/SequenceWindow' &&
+                                called == 'get' && descriptor == '(I)[J') {
+                            creditAcquisitions++
+                            super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC,
+                                    'com/hierynomus/smbj/connection/ConnectionAccessor', 'acquireCredits',
+                                    '(Lcom/hierynomus/smbj/connection/SequenceWindow;I)[J', false)
+                            return
+                        }
+                        if (opcode == org.objectweb.asm.Opcodes.INVOKEVIRTUAL && owner == 'com/hierynomus/mssmb2/SMB2Packet' &&
+                                called == 'getPacket' && descriptor == '()Lcom/hierynomus/mssmb2/SMB2Packet;' && ++packetReads == 1) {
+                            super.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0)
+                            super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC,
+                                    'com/hierynomus/smbj/connection/AuthenticatedTransportFactory', 'checkBeforeSend',
+                                    '(Lcom/hierynomus/smbj/connection/Connection;)V', false)
+                        }
+                        super.visitMethodInsn(opcode, owner, called, descriptor, itf)
+                    }
+                }
+            }
+
+            @Override
+            void visitEnd() {
+                if (packetReads != 2 || creditAcquisitions != 1) throw new GradleException('Reaudit the pinned SMBJ send method')
+                super.visitEnd()
+            }
+        }
+    }
+}
+
+// Mark an interrupt only where this thread's Condition.await actually threw it.
+// Other callers may later observe the same exception through a retired connection.
+abstract class SmbPromiseVisitor implements com.android.build.api.instrumentation.AsmClassVisitorFactory<com.android.build.api.instrumentation.InstrumentationParameters.None> {
+    boolean isInstrumentable(com.android.build.api.instrumentation.ClassData data) {
+        data.className in ['com.hierynomus.protocol.commons.concurrent.Promise',
+                           'com.hierynomus.protocol.commons.concurrent.PromiseBackedFuture']
+    }
+
+    org.objectweb.asm.ClassVisitor createClassVisitor(com.android.build.api.instrumentation.ClassContext context,
+                                                       org.objectweb.asm.ClassVisitor downstream) {
+        return new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, downstream) {
+            Set<String> waits = new HashSet<>()
+            boolean completedCheck = false
+            boolean future = context.currentClassData.className.endsWith('.PromiseBackedFuture')
+            @Override
+            org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                def method = super.visitMethod(access, name, desc, signature, exceptions)
+                if (future && name == 'isDone' && desc == '()Z') {
+                    return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, method) {
+                        @Override
+                        void visitMethodInsn(int opcode, String owner, String called, String descriptor, boolean itf) {
+                            if (owner == 'com/hierynomus/protocol/commons/concurrent/Promise' &&
+                                    called == 'isDelivered' && descriptor == '()Z') {
+                                if (completedCheck) throw new GradleException('Duplicate SMBJ completion check')
+                                completedCheck = true
+                                called = 'isFulfilled'
+                            }
+                            super.visitMethodInsn(opcode, owner, called, descriptor, itf)
+                        }
+                    }
+                }
+                if (name != 'tryRetrieve' || desc != '(JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;') return method
+                return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, method) {
+                    @Override
+                    void visitMaxs(int maxStack, int maxLocals) {
+                        super.visitMaxs(maxStack + 1, maxLocals)
+                    }
+
+                    @Override
+                    void visitMethodInsn(int opcode, String owner, String called, String descriptor, boolean itf) {
+                        if (opcode == org.objectweb.asm.Opcodes.INVOKEINTERFACE && owner == 'java/util/concurrent/locks/Condition' &&
+                                called == 'await' && descriptor in ['()V', '(JLjava/util/concurrent/TimeUnit;)Z']) {
+                            if (!waits.add(descriptor)) throw new GradleException('Reaudit duplicate SMBJ Promise wait')
+                            String arguments = '(Ljava/util/concurrent/locks/Condition;' + descriptor.substring(1)
+                            if (descriptor.endsWith(')Z')) {
+                                super.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0)
+                                arguments = arguments.replace(')Z', 'Lcom/hierynomus/protocol/commons/concurrent/Promise;)Z')
+                            }
+                            super.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC,
+                                    'me/zhanghai/android/files/provider/smb/client/SmbPromiseWait', 'await',
+                                    arguments, false)
+                        } else {
+                            super.visitMethodInsn(opcode, owner, called, descriptor, itf)
+                        }
+                    }
+                }
+            }
+            @Override
+            void visitEnd() {
+                if (future ? !completedCheck : waits.size() != 2) throw new GradleException('Reaudit pinned SMBJ Promise wait overloads')
+                super.visitEnd()
+            }
+        }
+    }
+}
+
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     variant.instrumentation.transformClassesWith(SmbNonceVisitor, com.android.build.api.instrumentation.InstrumentationScope.ALL) {}
+    [SmbOwnershipVisitor, SmbSendVisitor, SmbPromiseVisitor].each { visitor ->
+        variant.instrumentation.transformClassesWith(visitor, com.android.build.api.instrumentation.InstrumentationScope.ALL) {}
+        variant.unitTest?.instrumentation?.transformClassesWith(visitor, com.android.build.api.instrumentation.InstrumentationScope.ALL) {}
+    }
 }
 
 // Static shortcut XML is a resource and does not undergo Manifest placeholder substitution.
@@ -72,7 +249,7 @@ android {
         // Not supporting the ACCESS_LOCAL_NETWORK runtime permission yet.
         //noinspection OldTargetApi
         targetSdk 36
-        versionCode 2
+        versionCode 3
         versionName '1.0.0'
         resValue 'string', 'app_version', versionName + ' (' + versionCode + ')'
         buildConfigField 'String', 'FILE_PROVIDIER_AUTHORITY', 'APPLICATION_ID + ".file_provider"'

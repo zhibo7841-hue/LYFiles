@@ -27,7 +27,7 @@ internal class SmbFileAttributeView(
         val pathInformation = try {
             Client.getPathInformation(path, noFollowLinks)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(path.toString())
+            throw e.toIOException(path.toString())
         }
         return when (pathInformation) {
             is FileInformation -> SmbFileAttributes.from(pathInformation, path)
@@ -50,7 +50,7 @@ internal class SmbFileAttributeView(
         try {
             Client.setFileInformation(path, noFollowLinks, fileInformation)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(path.toString())
+            throw e.toIOException(path.toString())
         }
     }
 

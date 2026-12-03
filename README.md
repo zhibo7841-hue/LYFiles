@@ -16,16 +16,17 @@ A lightweight Android file manager for local and network files. LY Files 1.0.0 i
 
 ## Download
 
-The release page is the download location for `LYFiles-1.0.0.apk` and `SHA256SUMS.txt` once published. Check the APK against the checksum before installing. [LY Files 1.0.0 release](../../releases/tag/v1.0.0)
+The release page is the download location for `LYFiles-1.0.0.apk` and `SHA256SUMS.txt`. Check the APK against the checksum before installing. [LY Files 1.0.0 release](https://github.com/zhibo7841-hue/LYFiles/releases/tag/v1.0.0)
 
 The package is `com.lanyun.files`. Users upgrading a previous LY Files installation signed by LanYun Studio can install over it and keep their settings. First-time users should grant storage access and add their network locations. [Build and signing instructions](docs/RELEASE_PROCESS.md)
 
 ## Known limitations
 
-- **An open P1 SMB reliability issue blocks public-release acceptance.** During a prolonged network stall, a server file handle can remain open until the session closes. A blocked socket write has no application-enforced deadline. Failed or cancelled copies can leave partial destination files. Check the destination before retrying.
+- If a network connection stalls, the affected transfers may stop together. The time needed for Android to unblock a write and for the server to release open files has not been independently verified.
+- A failed move or copy can leave partial files or a temporary folder whose name starts with .ly-move-. Check both locations before retrying. When moving from a provider such as SFTP, another writer replacing the source under the same name can cause the replacement to be deleted. Overwriting an existing file can lose its previous contents if the transfer fails.
 - SFTP currently accepts the server's host key without verifying its identity. Saved connection credentials have no additional application-level encryption and can be included in system backups.
 - The phone's FTP server initially permits anonymous login and writes. Review the shared directory and access settings before starting it.
 
 ## Source and license
 
-LY Files is based on Material Files by Hai Zhang. Copyright © 2018 Hai Zhang. Through 2026-12-03, LanYun Studio's changes include the LY Files identity and artwork, SMB transfers, grid and file-list controls, transfer reporting, and removal of third-party analytics and crash reporting. LY Files is licensed under GPL-3.0-or-later. [Upstream Material Files](https://github.com/zhanghai/MaterialFiles) · [License](LICENSE) · [Third-party notices](app/src/main/res/raw/licenses.xml)
+LY Files is based on Material Files by Hai Zhang. Copyright © 2018 Hai Zhang. Through 2026-12-04, LanYun Studio's changes include the LY Files identity and artwork, SMB transfers, grid and file-list controls, transfer reporting, and removal of third-party analytics and crash reporting. LY Files is licensed under GPL-3.0-or-later. [Upstream Material Files](https://github.com/zhanghai/MaterialFiles) · [License](LICENSE) · [Third-party notices](app/src/main/res/raw/licenses.xml)

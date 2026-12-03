@@ -1,5 +1,16 @@
 package me.zhanghai.android.files.provider.common;
 
+import com.hierynomus.smbj.connection.AuthenticatedTransportFactory;
+import com.hierynomus.smbj.connection.Connection;
+import me.zhanghai.android.files.provider.smb.client.SmbDownload;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Semaphore;
+import java.util.ArrayDeque;
+import org.mockito.MockedStatic;
+import kotlin.Unit;
+
 import com.hierynomus.msfscc.fileinformation.FileAllInformation;
 import com.hierynomus.mssmb2.messages.SMB2ReadResponse;
 import com.hierynomus.smbj.common.SMBRuntimeException;
@@ -53,6 +64,7 @@ public class SmbDownloadRetentionTest {
     private final IOException readError = new IOException("read"), writeError = new IOException("write");
     private final IOException outputError = new IOException("output close"), sourceError = new IOException("source close");
     private final IOException cleanupError = new IOException("cleanup");
+    private boolean lostDeleteReply, failSourceOpen;
     private boolean failRead, failWrite, failOutputClose, failSourceClose, failCleanup;
     private boolean cancel, raceAtCreate, replaceDuringWrite, outputClosed, sourceClosed;
     private int wireReads, genericOpens, deletes;
@@ -87,8 +99,11 @@ public class SmbDownloadRetentionTest {
     private Object sourceCall(InvocationOnMock call) throws Throwable {
         switch (call.getMethod().getName()) {
             case "readAttributes": return attributes(sourceFile);
-            case "newByteChannel": return new FileByteChannel(smb,false);
+            case "newByteChannel":
+                if (failSourceOpen) throw sourceError;
+                return new FileByteChannel(smb,false);
             case "newInputStream":
+                if (failSourceOpen) throw sourceError;
                 genericOpens++;
                 return new FilterInputStream(Files.newInputStream(sourceFile)) {
                     @Override public void close() throws IOException {
@@ -97,7 +112,10 @@ public class SmbDownloadRetentionTest {
                         if (failSourceClose) throw sourceError;
                     }
                 };
-            case "delete": Files.delete(sourceFile); return null;
+            case "delete":
+                Files.delete(sourceFile);
+                if (lostDeleteReply) throw sourceError;
+                return null;
             default: return RETURNS_DEFAULTS.answer(call);
         }
     }
@@ -196,6 +214,59 @@ public class SmbDownloadRetentionTest {
         return false;
     }
 
+    private void checkAbandonedRead(boolean complete, boolean error) throws Exception {
+        AtomicLong now = new AtomicLong();
+        ArrayDeque<Runnable> ticks = new ArrayDeque<>();
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> { ticks.add(invocation.getArgument(0)); return null; }).when(scheduler)
+                .schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
+        CompletableFuture<SMB2ReadResponse> last = new CompletableFuture<>();
+        File controlled = mock(File.class, invocation -> {
+            if (invocation.getMethod().getName().equals("readAsync") && invocation.<Long>getArgument(0) > 0)
+                return last;
+            return smbCall(invocation);
+        });
+        FileAllInformation info = mock(FileAllInformation.class, RETURNS_DEEP_STUBS);
+        when(info.getStandardInformation().getEndOfFile()).thenReturn(2L);
+        doReturn(info).when(controlled).getFileInformation(FileAllInformation.class);
+        Connection owner = controlled.getDiskShare().getTreeConnect().getSession().getConnection();
+        when(owner.isConnected()).thenReturn(true);
+        when(controlled.getDiskShare().getTreeConnect().getConfig().getReadTimeout()).thenReturn(10L);
+        OutputStream broken = new OutputStream() {
+            @Override public void write(int b) throws IOException { throw writeError; }
+        };
+        java.lang.reflect.Field field = SmbDownload.class.getDeclaredField("memory");
+        field.setAccessible(true);
+        Semaphore memory = (Semaphore)field.get(null);
+        int initial = memory.availablePermits();
+        try (MockedStatic<AuthenticatedTransportFactory> transport =
+                     mockStatic(AuthenticatedTransportFactory.class)) {
+            transport.when(() -> AuthenticatedTransportFactory.retire(eq(owner), any()))
+                    .thenAnswer(invocation -> { when(owner.isConnected()).thenReturn(false); return null; });
+            assertSame(writeError, assertThrows(IOException.class, () ->
+                    SmbDownload.Companion.withWindow(2, now::get, scheduler, window -> {
+                        window.copy(controlled, broken, 2, 1, 0, null);
+                        return Unit.INSTANCE;
+                    })));
+            assertEquals(initial - 11, memory.availablePermits());
+            now.set(9_000_000L);
+            ticks.remove().run();
+            transport.verifyNoInteractions();
+            if (complete && error) last.completeExceptionally(readError);
+            else if (complete) last.complete(mock(SMB2ReadResponse.class));
+            now.set(10_000_000L);
+            ticks.remove().run();
+            if (complete) transport.verifyNoInteractions();
+            else transport.verify(() -> AuthenticatedTransportFactory.retire(eq(owner), any()));
+            assertTrue(ticks.isEmpty());
+            assertEquals(initial, memory.availablePermits());
+        }
+    }
+
+    @Test public void lateReadSuccessReturnsAdmissionWithoutRetirement() throws Exception { checkAbandonedRead(true, false); }
+    @Test public void terminalReadFailureReturnsAdmissionWithoutRetirement() throws Exception { checkAbandonedRead(true, true); }
+    @Test public void missingReadAtDeadlineReclaimsAdmission() throws Exception { checkAbandonedRead(false, false); }
+
     @Test public void largeDownloadAndAttributes() throws Exception {
         copy(StandardCopyOption.COPY_ATTRIBUTES);
         assertComplete();
@@ -204,21 +275,24 @@ public class SmbDownloadRetentionTest {
         assertTrue(sourceClosed);
         verify(times).setTimes(any(),any(),any());
     }
-    @Test public void midReadFailureRemovesPartialTarget() {
+    @Test public void midReadFailureRetainsPartialTarget() {
         failRead = true;
         assertTrue(causedBy(assertThrows(IOException.class,() -> copy()),readError));
-        assertFalse(Files.exists(targetFile));
+        assertTrue(Files.exists(targetFile));
+        assertEquals(0, deletes);
     }
-    @Test public void midWriteFailureRemovesPartialTarget() {
+    @Test public void midWriteFailureRetainsPartialTarget() {
         failWrite = true;
         assertSame(writeError,assertThrows(IOException.class,() -> copy()));
-        assertFalse(Files.exists(targetFile));
+        assertTrue(Files.exists(targetFile));
+        assertEquals(0, deletes);
     }
-    @Test public void localCloseFailureRemovesTarget() {
+    @Test public void localCloseFailureRetainsTarget() {
         failOutputClose = true;
         assertSame(outputError,assertThrows(IOException.class,() -> copy()));
         assertFalse(outputClosed);
-        assertFalse(Files.exists(targetFile));
+        assertTrue(Files.exists(targetFile));
+        assertEquals(0, deletes);
     }
     @Test public void remoteCloseFailurePreservesCompleteLocalTarget() throws Exception {
         failSourceClose = true;
@@ -227,10 +301,11 @@ public class SmbDownloadRetentionTest {
         assertEquals(0,deletes);
         verifyNoInteractions(times);
     }
-    @Test public void cancellationRemovesPartialTarget() {
+    @Test public void cancellationRetainsPartialTarget() {
         cancel = true;
         assertThrows(InterruptedIOException.class,() -> copy());
-        assertFalse(Files.exists(targetFile));
+        assertTrue(Files.exists(targetFile));
+        assertEquals(0, deletes);
         assertTrue(sourceClosed);
     }
     @Test public void writeAndBothCloseFailuresPreservePrimaryError() {
@@ -240,12 +315,14 @@ public class SmbDownloadRetentionTest {
         assertEquals(2,primary.getSuppressed().length);
         assertSame(outputError,primary.getSuppressed()[0]);
         assertTrue(causedBy(primary.getSuppressed()[1],sourceError));
-        assertFalse(Files.exists(targetFile));
+        assertTrue(Files.exists(targetFile));
+        assertEquals(0, deletes);
     }
-    @Test public void failedCleanupPreservesWriteException() throws Exception {
+    @Test public void unsafeCleanupIsNotAttemptedAfterWriteFailure() throws Exception {
         failWrite = failCleanup = true;
         assertSame(writeError,assertThrows(IOException.class,() -> copy()));
-        assertArrayEquals(new Throwable[]{cleanupError},writeError.getSuppressed());
+        assertEquals(0, writeError.getSuppressed().length);
+        assertEquals(0, deletes);
         assertEquals(BLOCK,Files.size(targetFile));
     }
     @Test public void missingFileKeyAllowsSuccessfulDownload() throws Exception {
@@ -278,16 +355,28 @@ public class SmbDownloadRetentionTest {
         assertArrayEquals(OTHER,Files.readAllBytes(targetFile));
         assertEquals(0,deletes);
     }
+    @Test public void unreadableSourcePreservesExistingOverwriteTargetAtBothSizes() throws Exception {
+        Files.write(targetFile, OTHER);
+        failSourceOpen = true;
+        for (int bytes : new int[] {data.length, 5}) {
+            Files.write(sourceFile, Arrays.copyOf(data, bytes));
+            assertSame(sourceError, assertThrows(IOException.class, () -> copy(StandardCopyOption.REPLACE_EXISTING)));
+            assertArrayEquals(OTHER, Files.readAllBytes(targetFile));
+        }
+        assertEquals(0, deletes);
+    }
+
     @Test public void authorizedOverwriteCompletes() throws Exception {
         Files.write(targetFile,OTHER);
         copy(StandardCopyOption.REPLACE_EXISTING);
         assertComplete();
     }
-    @Test public void authorizedOverwriteFailureRemovesOnlyNewPartial() throws Exception {
+    @Test public void authorizedOverwriteFailureRetainsNewPartial() throws Exception {
         Files.write(targetFile,OTHER);
         failWrite = true;
         assertSame(writeError,assertThrows(IOException.class,() -> copy(StandardCopyOption.REPLACE_EXISTING)));
-        assertFalse(Files.exists(targetFile));
+        assertTrue(Files.exists(targetFile));
+        assertEquals(1, deletes);
     }
     @Test public void ordinaryCopyAtThresholdPreservesExistingBehavior() throws Exception {
         Files.write(sourceFile,Arrays.copyOf(data,BLOCK));
@@ -297,6 +386,22 @@ public class SmbDownloadRetentionTest {
         assertEquals(0,wireReads);
         assertComplete();
     }
+    @Test public void committedSourceDeleteWithLostReplyPreservesTheOnlyCopy() throws Exception {
+        lostDeleteReply = true;
+        assertSame(sourceError, assertThrows(IOException.class, () -> PathExtensionsKt.moveTo(source, target)));
+        assertFalse(Files.exists(sourceFile));
+        assertArrayEquals(data, Files.readAllBytes(targetFile));
+        assertEquals(0, deletes);
+    }
+
+    @Test public void smallDownloadDoesNotUnlinkAReplacement() throws Exception {
+        Files.write(sourceFile, Arrays.copyOf(data, BLOCK));
+        replaceDuringWrite = true;
+        assertSame(writeError, assertThrows(IOException.class, this::copy));
+        assertArrayEquals(OTHER, Files.readAllBytes(targetFile));
+        assertEquals(0, deletes);
+    }
+
     @Test public void failedCrossProviderMoveKeepsSource() throws Exception {
         failSourceClose = true;
         assertSame(sourceError,assertThrows(IOException.class,() -> PathExtensionsKt.moveTo(source,target)));

@@ -5,6 +5,7 @@
 
 package me.zhanghai.android.files.provider.smb.client
 
+import com.hierynomus.smbj.connection.AuthenticatedTransportFactory
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.fileinformation.FileAllInformation
 import com.hierynomus.msfscc.fileinformation.FileStandardInformation
@@ -27,44 +28,86 @@ import java.nio.channels.AsynchronousCloseException
 import java.nio.channels.ClosedByInterruptException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-class FileByteChannel(
+class FileByteChannel @JvmOverloads constructor(
     private val file: File,
-    isAppend: Boolean
-// Cancelling reads leads to TransportException: Received response with unknown sequence number
+    isAppend: Boolean,
+    private val ownsFile: Boolean = true
+// A pending read can still receive a reply after a local wait ends.
 ) : AbstractFileByteChannel(
     isAppend, shouldCancelRead = false,
     readWaitTimeoutMillis = file.diskShare.treeConnect.config.readTimeout.takeIf { it > 0 } ?: 60_000L
 ) {
+    private class Read(val wire: Future<*>, val deadline: Long, data: Future<ByteBuffer>) :
+        Future<ByteBuffer> by data
+
     @Throws(IOException::class)
-    override fun onReadAsync(position: Long, size: Int, timeoutMillis: Long): Future<ByteBuffer> =
-        try {
+    override fun onReadAsync(position: Long, size: Int, timeoutMillis: Long): Future<ByteBuffer> {
+        val timeout = file.diskShare.treeConnect.config.readTimeout.takeIf { it > 0 } ?: 60_000L
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout)
+        val wire = try {
             FileAccessor.readAsync(file, position, size)
         } catch (e: SMBRuntimeException) {
             throw e.toIOException()
         }
-            .map(
-                { response ->
-                    when (response.header.statusCode) {
-                        NtStatus.STATUS_END_OF_FILE.value -> {
-                            return@map ByteBuffer::class.EMPTY
-                        }
-                        NtStatus.STATUS_SUCCESS.value -> {}
-                        else -> throw SMBApiException(response.header, "Read failed for $this")
-                            .toIOException()
-                    }
-                    val data = response.data
-                    if (data.isEmpty()) {
+        val data = wire.map(
+            { response ->
+                when (response.header.statusCode) {
+                    NtStatus.STATUS_END_OF_FILE.value -> {
                         return@map ByteBuffer::class.EMPTY
                     }
-                    val length = data.size.coerceAtMost(size)
-                    ByteBuffer.wrap(data, 0, length)
-                }, { e ->
-                    e.findCauseByClass<TimeoutException>()
-                        ?: ExecutionException(SMBRuntimeException(e).toIOException())
+                    NtStatus.STATUS_SUCCESS.value -> {}
+                    else -> throw SMBApiException(response.header, "Read failed for $this")
+                        .toIOException()
                 }
-            )
+                val data = response.data
+                if (data.isEmpty()) {
+                    return@map ByteBuffer::class.EMPTY
+                }
+                val length = data.size.coerceAtMost(size)
+                ByteBuffer.wrap(data, 0, length)
+            }, { e ->
+                e.findCauseByClass<TimeoutException>()
+                    ?: ExecutionException(SMBRuntimeException(e).toIOException())
+            }
+        )
+
+        return Read(wire, deadline, data)
+    }
+
+    override fun onDiscardedRead(read: Future<ByteBuffer>) {
+        val request = read as Read
+        if (request.wire.isDone) return
+        val owner = file.diskShare.treeConnect.session.connection
+        var interrupted = Thread.interrupted()
+        try {
+            while (!request.wire.isDone && owner.isConnected) {
+                val remaining = request.deadline - System.nanoTime()
+                if (remaining <= 0) {
+                    AuthenticatedTransportFactory.retire(owner, IOException("Abandoned SMB channel READ timed out"))
+                    return
+                }
+                try {
+                    request.wire.get(remaining, TimeUnit.NANOSECONDS)
+                    return
+                } catch (e: Exception) {
+                    if (request.wire.isDone) return
+                    if (e.localSmbInterrupt() != null || Thread.currentThread().isInterrupted) {
+                        interrupted = true
+                        Thread.interrupted()
+                    } else {
+                        // The pinned wire future reports an expired timed wait wrapped in ExecutionException.
+                        AuthenticatedTransportFactory.retire(owner, e)
+                        return
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
 
     @Throws(IOException::class)
     override fun onWrite(position: Long, source: ByteBuffer) {
@@ -81,6 +124,20 @@ class FileByteChannel(
         file.getFileInformation(FileAllInformation::class.java).toFileInformation()
     } catch (e: SMBRuntimeException) {
         throw e.toIOException()
+    }
+
+    // This handle came from an exclusive CREATE. Never reopen the pathname for rollback.
+    internal fun writeNewCopy(copy: () -> Unit) = use {
+        try {
+            copy()
+        } catch (failure: Throwable) {
+            try {
+                file.deleteOnClose()
+            } catch (cleanup: Exception) {
+                if (cleanup !== failure) failure.addSuppressed(cleanup)
+            }
+            throw failure
+        }
     }
 
     // Only used on a newly created handle owned exclusively by one sequential upload.
@@ -125,7 +182,7 @@ class FileByteChannel(
                 setClosed()
                 AsynchronousCloseException().apply { initCause(this@toIOException) }
             }
-            findCauseByClass<InterruptedException>() != null -> {
+            localSmbInterrupt() != null -> {
                 closeSafe()
                 ClosedByInterruptException().apply { initCause(this@toIOException) }
             }
@@ -134,14 +191,18 @@ class FileByteChannel(
 
     @Throws(IOException::class)
     override fun onClose() {
+        if (!ownsFile) return
+        val interrupted = Thread.interrupted()
         try {
             file.close()
         } catch (e: SMBRuntimeException) {
             throw when {
-                e.findCauseByClass<InterruptedException>() != null ->
+                e.localSmbInterrupt() != null ->
                     InterruptedIOException().apply { initCause(e) }
                 else -> IOException(e)
             }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 

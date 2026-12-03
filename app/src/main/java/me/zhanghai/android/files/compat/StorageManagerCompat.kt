@@ -68,7 +68,6 @@ private class PipeWriter(
                     offset += size.toLong()
                     outputStream.write(buffer, 0, size)
                 }
-                runBlocking { callback.awaitOnRelease(handler) }
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -77,6 +76,9 @@ private class PipeWriter(
             } catch (e2: IOException) {
                 e2.printStackTrace()
             }
+        } finally {
+            // A reader closing the pipe early must also release the backing file channel.
+            runBlocking { callback.awaitOnRelease(handler) }
         }
     }
 

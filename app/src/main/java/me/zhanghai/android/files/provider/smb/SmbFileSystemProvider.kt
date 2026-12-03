@@ -153,7 +153,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
                 openOptions.append
             )
         } catch (e: ClientException) {
-            throw e.toFileSystemException(file.toString())
+            throw e.toIOException(file.toString())
         }
     }
 
@@ -167,7 +167,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
             @Suppress("UNCHECKED_CAST")
             Client.openDirectoryIterator(directory) as CloseableIterator<Path>
         } catch (e: ClientException) {
-            throw e.toFileSystemException(directory.toString())
+            throw e.toIOException(directory.toString())
         }
         return PathIteratorDirectoryStream(iterator, iterator, filter)
     }
@@ -181,7 +181,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
         try {
             Client.createDirectory(directory)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(directory.toString())
+            throw e.toIOException(directory.toString())
         }
     }
 
@@ -215,7 +215,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
             Client.createSymbolicLink(link, reparseData)
         } catch (e: ClientException) {
             e.maybeThrowInvalidFileNameException(link.toString())
-            throw e.toFileSystemException(link.toString(), targetString)
+            throw e.toIOException(link.toString(), targetString)
         }
     }
 
@@ -226,7 +226,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
             Client.createLink(existing, link, true)
         } catch (e: ClientException) {
             e.maybeThrowInvalidFileNameException(link.toString())
-            throw e.toFileSystemException(link.toString(), existing.toString())
+            throw e.toIOException(link.toString(), existing.toString())
         }
     }
 
@@ -236,7 +236,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
         try {
             Client.delete(path)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(path.toString())
+            throw e.toIOException(path.toString())
         }
     }
 
@@ -245,7 +245,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
         val reparseData = try {
             Client.readSymbolicLink(link)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(link.toString())
+            throw e.toIOException(link.toString())
         }
         val target = reparseData.substituteName
         return ByteStringPath(target.toByteString())
@@ -287,12 +287,12 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
         val pathInformation = try {
             Client.getPathInformation(path, true)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(path.toString())
+            throw e.toIOException(path.toString())
         } as FileInformation
         val path2Information = try {
             Client.getPathInformation(path2, true)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(path2.toString())
+            throw e.toIOException(path2.toString())
         } as FileInformation
         return (SmbFileKey(path, pathInformation.fileId)
             == SmbFileKey(path2, path2Information.fileId))
@@ -326,7 +326,7 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
         try {
             Client.checkAccess(path, desiredAccess, false)
         } catch (e: ClientException) {
-            throw e.toFileSystemException(path.toString())
+            throw e.toIOException(path.toString())
         }
     }
 

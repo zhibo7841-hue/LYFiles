@@ -22,6 +22,13 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java8.nio.file.CopyOption
 import java8.nio.file.DirectoryIteratorException
+import java8.nio.file.AtomicMoveNotSupportedException
+import me.zhanghai.android.files.provider.common.ForeignCopyMove
+import me.zhanghai.android.files.provider.linux.LinuxPath
+import me.zhanghai.android.files.provider.smb.SmbFileKey
+import me.zhanghai.android.files.provider.smb.client.Client
+import me.zhanghai.android.files.provider.smb.SmbPath
+import me.zhanghai.android.files.provider.smb.client.ClientException
 import java8.nio.file.FileAlreadyExistsException
 import java8.nio.file.FileVisitResult
 import java8.nio.file.FileVisitor
@@ -1112,6 +1119,7 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
             } catch (e: InterruptedIOException) {
                 throw e
             } catch (e: IOException) {
+                checkMoveFallback(source, target, e)
                 sourcesToMove.add(source)
             }
             throwIfInterrupted()
@@ -1133,6 +1141,7 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
         transferInfo: TransferInfo,
         actionAllInfo: ActionAllInfo
     ) {
+        val directoryIdentities = mutableMapOf<Path, BasicFileAttributes>()
         Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
             @Throws(IOException::class)
             override fun preVisitDirectory(
@@ -1147,10 +1156,14 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
                 } catch (e: InterruptedIOException) {
                     throw e
                 } catch (e: IOException) {
+                    checkMoveFallback(directory, directoryInTarget, e)
                     e.printStackTrace()
                 }
                 val copied = copyForMove(directory, directoryInTarget, transferInfo, actionAllInfo)
                 throwIfInterrupted()
+                if (copied && (directory is SmbPath || (directory is LinuxPath && target is SmbPath))) {
+                    directoryIdentities[directory] = attributes
+                }
                 return if (copied) FileVisitResult.CONTINUE else FileVisitResult.SKIP_SUBTREE
             }
 
@@ -1164,6 +1177,7 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
                 } catch (e: InterruptedIOException) {
                     throw e
                 } catch (e: IOException) {
+                    checkMoveFallback(file, fileInTarget, e)
                     e.printStackTrace()
                 }
                 moveByCopy(file, fileInTarget, transferInfo, actionAllInfo)
@@ -1185,7 +1199,13 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
                 if (exception != null) {
                     throw exception
                 }
-                delete(directory, null, actionAllInfo)
+                val visited = directoryIdentities.remove(directory)
+                when {
+                    visited == null -> delete(directory, null, actionAllInfo)
+                    directory is SmbPath -> Client.removeMovedDirectory(directory,
+                        (visited.fileKey() as? SmbFileKey)?.fileId)
+                    else -> ForeignCopyMove.finishLocalFileMove(directory, visited)
+                }
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -1200,6 +1220,16 @@ private fun FileJob.copyForMove(
     transferInfo: TransferInfo,
     actionAllInfo: ActionAllInfo
 ): Boolean = copyOrMove(source, target, CopyMoveType.MOVE, true, true, transferInfo, actionAllInfo)
+
+// A lost SET_INFO or CLOSE response can follow a committed rename. Only a definite
+// conflict or unsupported atomic move belongs in the SMB copy/merge fallback.
+internal fun checkMoveFallback(source: Path, target: Path, failure: IOException) {
+    if (source !is SmbPath || target !is SmbPath) return
+    if (failure is AtomicMoveNotSupportedException) return
+    if (failure is FileAlreadyExistsException &&
+        (failure.cause == null || (failure.cause as? ClientException)?.isRenameCollision() == true)) return
+    throw failure
+}
 
 @Throws(IOException::class)
 private fun FileJob.moveAtomically(source: Path, target: Path) {

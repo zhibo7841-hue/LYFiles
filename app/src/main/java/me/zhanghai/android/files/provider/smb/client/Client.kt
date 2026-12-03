@@ -8,6 +8,7 @@ package me.zhanghai.android.files.provider.smb.client
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.msfscc.fileinformation.FileInternalInformation
 import com.hierynomus.msfscc.fileinformation.FileBasicInformation
 import com.hierynomus.msfscc.fileinformation.FileIdFullDirectoryInformation
 import com.hierynomus.msfscc.fileinformation.FileSettableInformation
@@ -25,6 +26,7 @@ import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.connection.AuthenticatedTransportFactory
+import com.hierynomus.smbj.connection.ConnectionAccessor.CreditsNotAcquired
 import com.hierynomus.smbj.common.SMBRuntimeException
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.Directory
@@ -37,7 +39,6 @@ import com.rapid7.client.dcerpc.mssrvs.ServerService
 import com.rapid7.client.dcerpc.transport.SMBTransport
 import com.rapid7.helper.smbj.io.SMB2Exception
 import com.rapid7.helper.smbj.share.NamedPipe
-import java8.nio.channels.SeekableByteChannel
 import jcifs.context.SingletonContext
 import me.zhanghai.android.files.provider.common.CloseableIterator
 import me.zhanghai.android.files.provider.common.copyTo
@@ -78,7 +79,7 @@ object Client {
         createDisposition: SMB2CreateDisposition,
         createOptions: Set<SMB2CreateOptions>,
         isAppend: Boolean
-    ): SeekableByteChannel {
+    ): FileByteChannel {
         val sharePath = path.sharePath ?: throw ClientException("$path does not have a share path")
         val session = getSession(path.authority)
         val share = getDiskShare(session, sharePath.name)
@@ -91,6 +92,21 @@ object Client {
             throw ClientException(e)
         }
         return FileByteChannel(file, isAppend)
+    }
+
+    // Request DELETE only for a newly created copy. A write-only share can still accept the
+    // copy if it explicitly refuses the extra access; FILE_CREATE remains exclusive both times.
+    fun openCopyTarget(path: Path): FileByteChannel {
+        fun open(access: Set<AccessMask>) = openByteChannel(
+            path, access, enumSetOf<FileAttributes>(), SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_CREATE,
+            enumSetOf(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT), false
+        )
+        try {
+            return open(enumSetOf(AccessMask.GENERIC_WRITE, AccessMask.DELETE))
+        } catch (e: ClientException) {
+            if (!e.isCreateAccessDenied()) throw e
+        }
+        return open(enumSetOf(AccessMask.GENERIC_WRITE))
     }
 
     @Throws(ClientException::class)
@@ -135,19 +151,21 @@ object Client {
             } catch (e: SMBRuntimeException) {
                 throw ClientException(e)
             }
-            val directoryIterator = directory.iterator(FileIdFullDirectoryInformation::class.java)
-                .asSequence()
-                .filter { fileInformation ->
-                    !fileInformation.fileName.let { it == "." || it == ".." }
-                }
-                .map { fileInformation ->
-                    path.resolve(fileInformation.fileName).also {
-                        directoryFileInformationCache[it] = fileInformation.toFileInformation()
+            return directory.transferTo { opened ->
+                val directoryIterator = opened.iterator(FileIdFullDirectoryInformation::class.java)
+                    .asSequence()
+                    .filter { fileInformation ->
+                        !fileInformation.fileName.let { it == "." || it == ".." }
                     }
-                }
-                .iterator()
-            return object : CloseableIterator<Path>, Iterator<Path> by directoryIterator,
-                Closeable by directory {}
+                    .map { fileInformation ->
+                        path.resolve(fileInformation.fileName).also {
+                            directoryFileInformationCache[it] = fileInformation.toFileInformation()
+                        }
+                    }
+                    .iterator()
+                object : CloseableIterator<Path>, Iterator<Path> by directoryIterator,
+                    Closeable by opened {}
+            }
         }
     }
 
@@ -265,6 +283,52 @@ object Client {
             diskEntry.use { it.createHardlink(linkSharePath.path, false) }
         } catch (e: SMBRuntimeException) {
             throw ClientException(e)
+        }
+    }
+
+    // Keep the original name and contents stable during a non-atomic move, then mark only
+    // that open for deletion. A copy failure leaves the source intact.
+    @JvmName("copyThenDeleteSource")
+    internal fun copyThenDeleteSource(path: Path, copy: () -> Unit) {
+        try {
+            val sharePath = path.sharePath ?: throw ClientException("Cannot move a share")
+            val share = getDiskShare(getSession(path.authority), sharePath.name)
+            share.open(sharePath.path, enumSetOf(AccessMask.DELETE), null,
+                enumSetOf(SMB2ShareAccess.FILE_SHARE_READ), SMB2CreateDisposition.FILE_OPEN,
+                enumSetOf(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)).use { source ->
+                copy()
+                source.deleteOnClose()
+            }
+            directoryFileInformationCache -= path
+        } catch (e: SMBRuntimeException) {
+            throw ClientException(e).toIOException(path.toString())
+        } catch (e: ClientException) {
+            throw e.toIOException(path.toString())
+        }
+    }
+
+    // A recursive copy has already walked away from its source directory. Check the
+    // identity on the very handle used for deletion, since the name may now be reused.
+    @JvmName("removeMovedDirectory")
+    internal fun removeMovedDirectory(path: Path, expectedId: Long?) {
+        if (expectedId == null || expectedId == 0L) throw IOException("Unknown moved directory identity: $path")
+        try {
+            val sharePath = path.sharePath ?: throw ClientException("Cannot remove a share")
+            val share = getDiskShare(getSession(path.authority), sharePath.name)
+            share.open(sharePath.path, enumSetOf(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES),
+                null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN,
+                enumSetOf(SMB2CreateOptions.FILE_DIRECTORY_FILE, SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)
+            ).use { directory ->
+                if (directory.getFileInformation(FileInternalInformation::class.java).indexNumber != expectedId) {
+                    throw IOException("Moved directory was replaced: $path")
+                }
+                directory.deleteOnClose()
+            }
+            directoryFileInformationCache -= path
+        } catch (e: SMBRuntimeException) {
+            throw ClientException(e).toIOException(path.toString())
+        } catch (e: ClientException) {
+            throw e.toIOException(path.toString())
         }
     }
 
@@ -398,9 +462,10 @@ object Client {
                                 throw ClientException(e)
                             }
                         } else {
-                            val sourceInputStream = FileByteChannel(sourceFile, false)
+                            // The outer use blocks own both files, including on interruption.
+                            val sourceInputStream = FileByteChannel(sourceFile, false, ownsFile = false)
                                 .newInputStream()
-                            val targetOutputStream = FileByteChannel(targetFile, false)
+                            val targetOutputStream = FileByteChannel(targetFile, false, ownsFile = false)
                                 .newOutputStream()
                             sourceInputStream.copyTo(targetOutputStream, intervalMillis, listener)
                         }
@@ -424,7 +489,7 @@ object Client {
     // @see https://gitlab.com/samba-team/devel/samba/-/blob/master/source3/libsmb/cli_smb2_fnum.c
     //      cli_smb2_rename
     @Throws(ClientException::class)
-    fun rename(path: Path, newPath: Path) {
+    fun rename(path: Path, newPath: Path, replaceExisting: Boolean) {
         val sharePath = path.sharePath ?: throw ClientException("$path does not have a share path")
         val newSharePath = newPath.sharePath
             ?: throw ClientException("$newPath does not have a share path")
@@ -448,7 +513,7 @@ object Client {
             throw ClientException(e)
         }
         try {
-            diskEntry.use { it.rename(newSharePath.path, true) }
+            diskEntry.use { it.rename(newSharePath.path, replaceExisting) }
         } catch (e: SMBRuntimeException) {
             throw ClientException(e)
         }
@@ -648,8 +713,19 @@ object Client {
 
     // Keep the RPC factory's single retry for a busy pipe, before issuing any RPC.
     private fun openServerServicePipe(session: Session, ipc: PipeShare): NamedPipe {
+        // DCERPC constructs and submits its own CREATE, outside SMBJ Share.createFile.
+        fun open(): NamedPipe = try {
+            NamedPipe(session, ipc, "srvsvc")
+        } catch (notSent: CreditsNotAcquired) {
+            throw notSent
+        } catch (rejected: SMB2Exception) {
+            throw rejected
+        } catch (failure: Exception) {
+            AuthenticatedTransportFactory.retire(session.connection, failure)
+            throw failure
+        }
         try {
-            return NamedPipe(session, ipc, "srvsvc")
+            return open()
         } catch (e: SMB2Exception) {
             if (e.status != NtStatus.STATUS_PIPE_NOT_AVAILABLE) throw e
         }
@@ -659,7 +735,7 @@ object Client {
             Thread.currentThread().interrupt()
             throw InterruptedIOException().apply { initCause(e) }
         }
-        return NamedPipe(session, ipc, "srvsvc")
+        return open()
     }
 
     @Throws(ClientException::class)

@@ -35,7 +35,9 @@ abstract class AbstractFileByteChannel(
     private val readBuffer = ReadBuffer()
     private val ioLock = Any()
 
-    private var isOpen = true
+    private enum class State { OPEN, CLOSING, REMOTE_CLOSED, CLOSED }
+
+    private var state = State.OPEN
     private val closeLock = Any()
 
     @Throws(IOException::class)
@@ -48,7 +50,7 @@ abstract class AbstractFileByteChannel(
         if (remaining == 0) {
             return 0
         }
-        return synchronized(ioLock) {
+        return withOpenIo {
             readBuffer.read(destination).also {
                 if (it != -1) {
                     position += it
@@ -84,7 +86,7 @@ abstract class AbstractFileByteChannel(
         if (remaining == 0) {
             return 0
         }
-        synchronized(ioLock) {
+        return withOpenIo {
             if (isAppend) {
                 onAppend(source)
                 position = onSize()
@@ -92,7 +94,7 @@ abstract class AbstractFileByteChannel(
                 onWrite(position, source)
                 position += remaining - source.remaining()
             }
-            return remaining
+            remaining
         }
     }
 
@@ -108,11 +110,11 @@ abstract class AbstractFileByteChannel(
     @Throws(IOException::class)
     final override fun position(): Long {
         ensureOpen()
-        synchronized(ioLock) {
+        return withOpenIo {
             if (isAppend) {
                 position = onSize()
             }
-            return position
+            position
         }
     }
 
@@ -122,7 +124,7 @@ abstract class AbstractFileByteChannel(
             // Ignored.
             return this
         }
-        synchronized(ioLock) {
+        withOpenIo {
             readBuffer.reposition(position, newPosition)
             position = newPosition
         }
@@ -132,14 +134,14 @@ abstract class AbstractFileByteChannel(
     @Throws(IOException::class)
     final override fun size(): Long {
         ensureOpen()
-        return onSize()
+        return withOpenIo { onSize() }
     }
 
     @Throws(IOException::class)
     final override fun truncate(size: Long): SeekableByteChannel {
         ensureOpen()
         require(size >= 0)
-        synchronized(ioLock) {
+        withOpenIo {
             val currentSize = onSize()
             if (size >= currentSize) {
                 return this
@@ -159,7 +161,7 @@ abstract class AbstractFileByteChannel(
     @Throws(IOException::class)
     final override fun force(metaData: Boolean) {
         ensureOpen()
-        synchronized(ioLock) {
+        withOpenIo {
             onForce(metaData)
         }
     }
@@ -170,36 +172,60 @@ abstract class AbstractFileByteChannel(
     @Throws(ClosedChannelException::class)
     private fun ensureOpen() {
         synchronized(closeLock) {
-            if (!isOpen) {
+            if (state != State.OPEN) {
                 throw ClosedChannelException()
             }
         }
     }
 
-    final override fun isOpen(): Boolean = synchronized(closeLock) { isOpen }
+    private inline fun <T> withOpenIo(block: () -> T): T = synchronized(ioLock) {
+        // A caller may have queued before close published its intent.
+        ensureOpen()
+        block()
+    }
+
+    final override fun isOpen(): Boolean = synchronized(closeLock) { state == State.OPEN }
 
     @Throws(IOException::class)
     final override fun close() {
         synchronized(closeLock) {
-            if (!isOpen) {
-                return
+            if (state == State.OPEN) state = State.CLOSING
+        }
+        // Publish closure before waiting for I/O. An interrupted caller can reenter here
+        // while it holds ioLock. Concurrent closers wait for the one cleanup to finish.
+        synchronized(ioLock) {
+            val closeHandle = synchronized(closeLock) {
+                if (state == State.CLOSED) return
+                val needed = state != State.REMOTE_CLOSED
+                state = State.CLOSED
+                needed
             }
-            isOpen = false
-            synchronized(ioLock) {
+            if (shouldCancelRead) {
                 readBuffer.closeSafe()
-                onClose()
+                if (closeHandle) onClose()
+            } else {
+                // The SMB server gets the original handle CLOSE before we wait for its last READ.
+                try {
+                    if (closeHandle) onClose()
+                } finally {
+                    readBuffer.closeSafe()
+                }
             }
         }
     }
 
     protected fun setClosed() {
         synchronized(closeLock) {
-            isOpen = false
+            // A peer-confirmed close still leaves local read-buffer cleanup to close().
+            if (state != State.CLOSED) state = State.REMOTE_CLOSED
         }
     }
 
     @Throws(IOException::class)
     protected open fun onClose() {}
+
+    // SMB retains a submitted READ until its response or original deadline.
+    protected open fun onDiscardedRead(read: Future<ByteBuffer>) {}
 
     private inner class ReadBuffer : Closeable {
         private val buffer = ByteBuffer.allocate(BUFFER_SIZE).apply { limit(0) }
@@ -249,10 +275,13 @@ abstract class AbstractFileByteChannel(
                 }
                 throw IOException("Timed out waiting for file data", e)
             } catch (e: CancellationException) {
+                onDiscardedRead(future)
                 throw InterruptedIOException().apply { initCause(e) }
             } catch (e: InterruptedException) {
+                onDiscardedRead(future)
                 throw InterruptedIOException().apply { initCause(e) }
             } catch (e: ExecutionException) {
+                onDiscardedRead(future)
                 val exception = e.cause ?: e
                 if (exception is IOException) {
                     throw exception
@@ -267,8 +296,10 @@ abstract class AbstractFileByteChannel(
                 return
             }
             bufferedPosition += buffer.remaining()
-            synchronized(pendingReadLock) {
-                pendingRead = readIntoBufferAsync()
+            if (isOpen()) {
+                synchronized(pendingReadLock) {
+                    pendingRead = readIntoBufferAsync()
+                }
             }
         }
 
@@ -295,20 +326,20 @@ abstract class AbstractFileByteChannel(
 
         private fun cancelPendingRead() {
             pendingReadTimedOut = false
-            synchronized(pendingReadLock) {
-                pendingRead?.let {
-                    if (shouldCancelRead) {
-                        it.cancel(true)
-                        if (joinCancelledRead) {
-                            try {
-                                it.get()
-                            } catch (e: Exception) {
-                                // Ignored
-                            }
-                        }
+            val future = synchronized(pendingReadLock) {
+                pendingRead.also { pendingRead = null }
+            } ?: return
+            if (shouldCancelRead) {
+                future.cancel(true)
+                if (joinCancelledRead) {
+                    try {
+                        future.get()
+                    } catch (_: Exception) {
+                        // The original provider owns cancellation.
                     }
-                    pendingRead = null
                 }
+            } else {
+                onDiscardedRead(future)
             }
         }
     }
